@@ -4,7 +4,7 @@
 //! (Silero, through whisper.cpp). [`Segmenter`] is pure logic over those
 //! frames: it decides where each part starts and ends.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -21,6 +21,19 @@ const BLOCK: usize = 8;
 const CONTEXT: usize = 16;
 
 pub const SILERO_MODEL: &[u8] = include_bytes!("../assets/ggml-silero-v5.1.2.bin");
+
+/// The embedded Silero model as a file in `dir` (whisper.cpp only loads from
+/// disk), written once.
+pub fn model_file(dir: &Path) -> Result<PathBuf> {
+    let path = dir.join("ggml-silero-v5.1.2.bin");
+    if std::fs::metadata(&path).map(|m| m.len()).ok() != Some(SILERO_MODEL.len() as u64) {
+        std::fs::create_dir_all(dir)?;
+        let tmp = path.with_extension("part");
+        std::fs::write(&tmp, SILERO_MODEL)?;
+        std::fs::rename(&tmp, &path)?;
+    }
+    Ok(path)
+}
 
 pub fn frames(d: Duration) -> usize {
     (d.as_secs_f64() * RATE as f64 / FRAME as f64).round() as usize

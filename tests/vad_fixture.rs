@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use imla::vad::{Params, SILERO_MODEL, Segmenter, Vad};
+use imla::vad::{Params, Segmenter, Vad};
 
 fn secs(d: Duration) -> f64 {
     d.as_secs_f64()
@@ -13,8 +13,7 @@ fn secs(d: Duration) -> f64 {
 fn two_sentences_make_two_parts() {
     let dir = std::env::temp_dir().join(format!("imla-vad-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let model = dir.join("silero.bin");
-    std::fs::write(&model, SILERO_MODEL).unwrap();
+    let model = imla::vad::model_file(&dir).unwrap();
 
     let reader = hound::WavReader::open("tests/fixtures/two-parts.wav").unwrap();
     assert_eq!(reader.spec().sample_rate, 16_000);

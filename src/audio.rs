@@ -6,7 +6,7 @@ use flacenc::error::Verify;
 
 use crate::vad::RATE;
 
-fn to_i16(sample: f32) -> i16 {
+pub fn to_i16(sample: f32) -> i16 {
     (sample.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16
 }
 

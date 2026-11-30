@@ -9,6 +9,7 @@ repository = "https://github.com/Amjad50/imla"
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
+cpal = "0.18.2"
 dirs = "7.0.0"
 flacenc = "0.5.1"
 jiff = "1.0.3"

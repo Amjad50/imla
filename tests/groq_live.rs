@@ -4,15 +4,14 @@ use std::time::Duration;
 
 use imla::config::{Provider, Secret};
 use imla::stt::OpenAi;
-use imla::vad::{Params, SILERO_MODEL, Segmenter, Vad};
+use imla::vad::{Params, Segmenter, Vad};
 
 #[tokio::test]
 #[ignore = "needs GROQ_API_KEY and the network"]
 async fn the_fixture_transcribes_part_by_part() {
     let dir = std::env::temp_dir().join(format!("imla-groq-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let model = dir.join("silero.bin");
-    std::fs::write(&model, SILERO_MODEL).unwrap();
+    let model = imla::vad::model_file(&dir).unwrap();
     let audio: Vec<f32> = hound::WavReader::open("tests/fixtures/two-parts.wav")
         .unwrap()
         .into_samples::<i16>()
