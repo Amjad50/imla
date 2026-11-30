@@ -11,8 +11,6 @@ use serde::{Deserialize, Serialize};
 pub struct State {
     /// The language selected last; one of `languages.list`.
     pub language: Option<String>,
-    /// Lets the RemoteDesktop portal skip its permission dialog next time.
-    pub remote_desktop_token: Option<String>,
 }
 
 impl State {
@@ -50,7 +48,6 @@ mod tests {
         assert_eq!(State::load_from(&path), State::default());
         let s = State {
             language: Some("ar".into()),
-            remote_desktop_token: Some("tok".into()),
         };
         s.save_to(&path).unwrap();
         assert_eq!(State::load_from(&path), s);
