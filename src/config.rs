@@ -1,0 +1,304 @@
+//! `~/.config/imla/config.toml`: every key is optional, the daemon never writes it.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Deserializer};
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub hotkeys: Hotkeys,
+    pub languages: Languages,
+    pub segmentation: Segmentation,
+    pub transcription: Transcription,
+    /// `[provider.<name>]`: settings per provider, named in `transcription.providers`.
+    pub provider: BTreeMap<String, Provider>,
+    pub output: Output,
+    pub history: History,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Hotkeys {
+    pub dictate: String,
+    pub next_language: String,
+    pub cancel: Option<String>,
+}
+
+impl Default for Hotkeys {
+    fn default() -> Self {
+        Self {
+            dictate: "F9".into(),
+            next_language: "F8".into(),
+            cancel: None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Languages {
+    /// What `next-language` steps through; `auto` lets the provider detect it.
+    pub list: Vec<String>,
+}
+
+impl Default for Languages {
+    fn default() -> Self {
+        Self {
+            list: vec!["auto".into(), "en".into()],
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Segmentation {
+    /// Silence that ends a part.
+    #[serde(deserialize_with = "duration")]
+    pub pause: Duration,
+    /// Longest part; a longer stretch is cut at its quietest point.
+    #[serde(deserialize_with = "duration")]
+    pub max_part: Duration,
+}
+
+impl Default for Segmentation {
+    fn default() -> Self {
+        Self {
+            pause: Duration::from_secs(1),
+            max_part: Duration::from_secs(45),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Transcription {
+    /// Tried in order for each part.
+    pub providers: Vec<String>,
+}
+
+impl Default for Transcription {
+    fn default() -> Self {
+        Self {
+            providers: vec!["groq".into()],
+        }
+    }
+}
+
+/// An OpenAI-compatible `/audio/transcriptions` endpoint.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Provider {
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    pub api_key: Option<Secret>,
+    /// Requests per minute the client stays under.
+    pub rpm: Option<u32>,
+}
+
+/// Where a secret comes from; secrets themselves never live in the config.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, untagged)]
+pub enum Secret {
+    Env { env: String },
+    File { file: String },
+    Cmd { cmd: String },
+}
+
+impl Secret {
+    pub fn read(&self) -> Result<String> {
+        let value = match self {
+            Self::Env { env } => {
+                std::env::var(env).with_context(|| format!("${env} is not set"))?
+            }
+            Self::File { file } => {
+                let path = expand_home(file);
+                std::fs::read_to_string(&path)
+                    .with_context(|| format!("reading {}", path.display()))?
+            }
+            Self::Cmd { cmd } => {
+                let out = std::process::Command::new("sh")
+                    .args(["-c", cmd])
+                    .output()?;
+                if !out.status.success() {
+                    bail!(
+                        "`{cmd}` failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    );
+                }
+                String::from_utf8(out.stdout)?
+            }
+        };
+        let value = value.trim().to_owned();
+        if value.is_empty() {
+            bail!("the secret is empty");
+        }
+        Ok(value)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Output {
+    pub restore_clipboard: bool,
+}
+
+impl Default for Output {
+    fn default() -> Self {
+        Self {
+            restore_clipboard: true,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct History {
+    /// Audio older than this is deleted; text is kept.
+    pub keep_days: u32,
+    #[serde(deserialize_with = "size")]
+    pub max_size: u64,
+}
+
+impl Default for History {
+    fn default() -> Self {
+        Self {
+            keep_days: 30,
+            max_size: 2 << 30,
+        }
+    }
+}
+
+impl Config {
+    pub fn path() -> PathBuf {
+        crate::paths::config_dir().join("config.toml")
+    }
+
+    /// The config at [`Config::path`], or the defaults when there is none.
+    pub fn load() -> Result<Self> {
+        Self::load_from(&Self::path())
+    }
+
+    pub fn load_from(path: &Path) -> Result<Self> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => toml::from_str(&text).with_context(|| format!("in {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+}
+
+pub fn expand_home(path: &str) -> PathBuf {
+    match path.strip_prefix("~/") {
+        Some(rest) => dirs::home_dir().unwrap_or_default().join(rest),
+        None => PathBuf::from(path),
+    }
+}
+
+fn duration<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
+    let text = String::deserialize(d)?;
+    parse_duration(&text).ok_or_else(|| {
+        serde::de::Error::custom(format!("bad duration {text:?}, try \"800ms\" or \"1.5s\""))
+    })
+}
+
+fn size<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    let text = String::deserialize(d)?;
+    parse_size(&text).ok_or_else(|| {
+        serde::de::Error::custom(format!("bad size {text:?}, try \"500MB\" or \"2GB\""))
+    })
+}
+
+fn split_unit(text: &str) -> (f64, String) {
+    let text = text.trim();
+    let at = text
+        .find(|c: char| c.is_ascii_alphabetic())
+        .unwrap_or(text.len());
+    (
+        text[..at].trim().parse().unwrap_or(f64::NAN),
+        text[at..].to_ascii_lowercase(),
+    )
+}
+
+pub fn parse_duration(text: &str) -> Option<Duration> {
+    let (n, unit) = split_unit(text);
+    let secs = match unit.as_str() {
+        "ms" => n / 1000.0,
+        "s" => n,
+        "m" | "min" => n * 60.0,
+        _ => return None,
+    };
+    (secs.is_finite() && secs >= 0.0).then(|| Duration::from_secs_f64(secs))
+}
+
+pub fn parse_size(text: &str) -> Option<u64> {
+    let (n, unit) = split_unit(text);
+    let scale = match unit.as_str() {
+        "b" | "" => 1u64,
+        "kb" => 1 << 10,
+        "mb" => 1 << 20,
+        "gb" => 1 << 30,
+        _ => return None,
+    };
+    (n.is_finite() && n >= 0.0).then_some((n * scale as f64) as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_config_is_all_defaults() {
+        let c: Config = toml::from_str("").unwrap();
+        assert_eq!(c.hotkeys.dictate, "F9");
+        assert_eq!(c.segmentation.pause, Duration::from_secs(1));
+        assert_eq!(c.transcription.providers, ["groq"]);
+        assert_eq!(c.history.max_size, 2 << 30);
+    }
+
+    #[test]
+    fn full_config_parses() {
+        let c: Config = toml::from_str(
+            r#"
+            [languages]
+            list = ["auto", "en", "ar"]
+            [segmentation]
+            pause = "800ms"
+            max_part = "1m"
+            [transcription]
+            providers = ["groq", "local"]
+            [provider.groq]
+            model = "whisper-large-v3"
+            api_key = { env = "GROQ_API_KEY" }
+            [history]
+            max_size = "1.5GB"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(c.languages.list, ["auto", "en", "ar"]);
+        assert_eq!(c.segmentation.pause, Duration::from_millis(800));
+        assert_eq!(c.segmentation.max_part, Duration::from_secs(60));
+        let groq = &c.provider["groq"];
+        assert_eq!(groq.model.as_deref(), Some("whisper-large-v3"));
+        assert!(matches!(groq.api_key, Some(Secret::Env { .. })));
+        assert_eq!(c.history.max_size, 3 << 29);
+    }
+
+    #[test]
+    fn typos_are_errors_not_silently_ignored() {
+        assert!(toml::from_str::<Config>("[segmentation]\npuase = \"1s\"").is_err());
+        assert!(toml::from_str::<Config>("[segmentation]\npause = \"1 sec\"").is_err());
+    }
+
+    #[test]
+    fn secrets_come_from_commands() {
+        let s = Secret::Cmd {
+            cmd: "printf ' gsk_x\\n'".into(),
+        };
+        assert_eq!(s.read().unwrap(), "gsk_x");
+        assert!(Secret::Cmd { cmd: "true".into() }.read().is_err());
+    }
+}
