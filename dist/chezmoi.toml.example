@@ -1,0 +1,14 @@
+# Drop this into your chezmoi `.chezmoiexternal.toml` to install the single
+# release binary straight into ~/.local/bin/imla:
+[".local/bin/imla"]
+    type = "file"
+    url = "https://github.com/Amjad50/imla/releases/latest/download/imla-linux-x86_64"
+    executable = true
+    refreshPeriod = "168h"
+
+# Pair with a `run_onchange_after_install-imla.sh.tmpl` script in your chezmoi
+# source directory so systemd is reloaded whenever the binary updates:
+#
+#   #!/bin/sh
+#   # hash: {{ include ".local/bin/imla" | sha256sum }}
+#   "$HOME/.local/bin/imla" install
