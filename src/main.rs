@@ -37,6 +37,10 @@ enum Command {
     Retry { id: String },
     /// Print the effective configuration and check the providers' keys.
     Config,
+    /// Install and enable the systemd user service and desktop file for this binary.
+    Install,
+    /// Stop, disable, and remove the systemd user service and desktop file.
+    Uninstall,
 }
 
 #[tokio::main]
@@ -53,6 +57,8 @@ async fn main() -> Result<()> {
         Command::Daemon => return imla::daemon::run().await,
         Command::History { id, limit } => return history(id, limit),
         Command::Config => return show_config(),
+        Command::Install => return imla::install::install(),
+        Command::Uninstall => return imla::install::uninstall(),
         Command::Toggle => Request::Toggle,
         Command::Start => Request::Start,
         Command::Stop => Request::Stop,
