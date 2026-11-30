@@ -30,26 +30,28 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install native build dependencies
+      - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake clang libclang-dev pkg-config libasound2-dev libxkbcommon-dev
 
-      - name: Install ARM64 cross-compilation toolchain
+      - name: Install ARM64 cross-compilation toolchain and ALSA sysroot
         if: matrix.cross
         run: |
-          sudo dpkg --add-architecture arm64
-          sudo sed -i -E 's/^deb (http:\/\/.*ubuntu\.com\/ubuntu)/deb [arch=amd64] \1/' /etc/apt/sources.list
-          cat <<'EOF' | sudo tee /etc/apt/sources.list.d/arm64-ports.list
-          deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports jammy main restricted universe
-          deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports jammy-updates main restricted universe
-          deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports jammy-security main restricted universe
-          EOF
-          sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
-            libasound2-dev:arm64
+            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+          mkdir -p /tmp/arm64-sysroot /tmp/arm64-debs
+          BASE="http://ports.ubuntu.com/ubuntu-ports/pool/main/a/alsa-lib"
+          for pkg in \
+            libasound2_1.2.6.1-1ubuntu1.3_arm64.deb \
+            libasound2-dev_1.2.6.1-1ubuntu1.3_arm64.deb; do
+            curl -fsSL --retry 3 "$BASE/$pkg" -o "/tmp/arm64-debs/$pkg"
+            dpkg-deb -x "/tmp/arm64-debs/$pkg" /tmp/arm64-sysroot
+          done
+          sed -i 's|^prefix=/usr|prefix=/tmp/arm64-sysroot/usr|' \
+            /tmp/arm64-sysroot/usr/lib/aarch64-linux-gnu/pkgconfig/alsa.pc
+          ls -la /tmp/arm64-sysroot/usr/lib/aarch64-linux-gnu/libasound*
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -79,7 +81,8 @@ jobs:
           CMAKE_C_COMPILER: aarch64-linux-gnu-gcc
           CMAKE_CXX_COMPILER: aarch64-linux-gnu-g++
           PKG_CONFIG_ALLOW_CROSS: "1"
-          PKG_CONFIG_LIBDIR: /usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig
+          PKG_CONFIG_LIBDIR: /tmp/arm64-sysroot/usr/lib/aarch64-linux-gnu/pkgconfig
+          RUSTFLAGS: "-L /tmp/arm64-sysroot/usr/lib/aarch64-linux-gnu"
           BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_gnu: "--sysroot=/usr/aarch64-linux-gnu -I/usr/aarch64-linux-gnu/include"
         run: |
           cargo build --release --target ${{ matrix.target }}
@@ -87,10 +90,26 @@ jobs:
           cp target/${{ matrix.target }}/release/imla ${{ matrix.asset }}
           file ${{ matrix.asset }}
 
+      - name: Package cargo-binstall tarball
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "$TAG" != v* ]]; then
+            TAG="v$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          fi
+          DIR="imla-${{ matrix.target }}-${TAG}"
+          mkdir -p "$DIR"
+          cp "${{ matrix.asset }}" "$DIR/imla"
+          chmod +x "$DIR/imla"
+          cp README.md LICENSE "$DIR/"
+          tar -czf "${DIR}.tgz" "$DIR"
+          ls -lh "${{ matrix.asset }}" "${DIR}.tgz"
+
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
-          path: ${{ matrix.asset }}
+          path: |
+            ${{ matrix.asset }}
+            imla-${{ matrix.target }}-*.tgz
 
   release:
     needs: build
@@ -106,7 +125,7 @@ jobs:
         working-directory: artifacts
         run: |
           chmod +x imla-linux-*
-          sha256sum imla-linux-x86_64 imla-linux-aarch64 > SHA256SUMS
+          sha256sum imla-linux-* imla-*.tgz > SHA256SUMS
           cat SHA256SUMS
 
       - name: Create draft GitHub Release
@@ -117,4 +136,5 @@ jobs:
           files: |
             artifacts/imla-linux-x86_64
             artifacts/imla-linux-aarch64
+            artifacts/imla-*.tgz
             artifacts/SHA256SUMS

@@ -40,3 +40,8 @@ wl-clipboard-rs = "0.9.5"
 
 [dev-dependencies]
 hound = "3.5.1"
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }-v{ version }.tgz"
+bin-dir = "{ name }-{ target }-v{ version }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
