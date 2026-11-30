@@ -15,6 +15,7 @@ pub mod overlay;
 pub mod paths;
 pub mod polish;
 pub mod recorder;
+pub mod setup;
 pub mod sound;
 pub mod state;
 pub mod store;

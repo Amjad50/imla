@@ -25,8 +25,15 @@ enum Command {
     Cancel,
     /// Show the language, or change it: `next`, or a code such as `ar`.
     Lang { language: Option<String> },
-    /// Show what the daemon is doing.
-    Status,
+    /// Show what the daemon is doing (pass --follow for streaming JSON, e.g. Waybar/Quickshell).
+    Status {
+        /// Stream one JSON object per line as daemon state changes.
+        #[arg(short, long)]
+        follow: bool,
+        /// Print a single JSON object instead of human-readable text.
+        #[arg(long)]
+        json: bool,
+    },
     /// List recent dictations, or show one in full.
     History {
         id: Option<String>,
@@ -37,6 +44,10 @@ enum Command {
     Retry { id: String },
     /// Print the effective configuration and check the providers' keys.
     Config,
+    /// Interactive setup wizard: writes config.toml and installs the user service.
+    Setup,
+    /// Check config, API keys, microphone, Wayland capabilities, paste backend, and service.
+    Doctor,
     /// Install and enable the systemd user service and desktop file for this binary.
     Install,
     /// Stop, disable, and remove the systemd user service and desktop file.
@@ -57,13 +68,35 @@ async fn main() -> Result<()> {
         Command::Daemon => return imla::daemon::run().await,
         Command::History { id, limit } => return history(id, limit),
         Command::Config => return show_config(),
+        Command::Setup => return imla::setup::setup().await,
+        Command::Doctor => return imla::setup::doctor().await,
         Command::Install => return imla::install::install(),
         Command::Uninstall => return imla::install::uninstall(),
+        Command::Status { follow: true, .. } => {
+            return ipc::follow(|s| {
+                if let Ok(line) = serde_json::to_string(&s) {
+                    println!("{line}");
+                }
+            })
+            .await;
+        }
+        Command::Status {
+            follow: false,
+            json: true,
+        } => {
+            let s = ipc::send(&Request::Status).await?;
+            println!("{}", serde_json::to_string(&s)?);
+            return Ok(());
+        }
+        Command::Status {
+            follow: false,
+            json: false,
+        } => Request::Status,
         Command::Toggle => Request::Toggle,
         Command::Start => Request::Start,
         Command::Stop => Request::Stop,
         Command::Cancel => Request::Cancel,
-        Command::Status | Command::Lang { language: None } => Request::Status,
+        Command::Lang { language: None } => Request::Status,
         Command::Lang { language: Some(l) } if l == "next" => Request::NextLanguage,
         Command::Lang {
             language: Some(language),
