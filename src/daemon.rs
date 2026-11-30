@@ -13,16 +13,19 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Mutex, Semaphore, mpsc, watch};
+use tokio::sync::{Mutex, Notify, Semaphore, mpsc, watch};
 
 use crate::config::Config;
 use crate::hotkeys::Action;
 use crate::ipc::{Reply, Request, Status};
 use crate::output::{Keyboard, Saved, parse_chord, set_selections};
+use crate::overlay::{OverlayAction, OverlayHandle, PillState};
 use crate::recorder::Recorder;
+use crate::sound::{self, Cue};
 use crate::state::State;
 use crate::store::{Dictation, Done, Store};
 use crate::stt::{OpenAi, Retry, Transcript};
+use crate::tray::{TrayAction, TrayHandle};
 use crate::vad::{self, Part};
 use crate::{audio, paths};
 
@@ -50,6 +53,14 @@ struct Shared {
     in_flight: Semaphore,
     /// Parts cut but not typed yet, over all dictations.
     pending: AtomicUsize,
+    /// Whether the microphone is actively recording.
+    recording: AtomicBool,
+    /// Floating Flow-style pill overlay, if layer-shell is available.
+    overlay: Option<OverlayHandle>,
+    /// System tray icon (StatusNotifierItem), if available.
+    tray: Option<TrayHandle>,
+    /// Whether start/stop/cancel sound cues are enabled.
+    sounds: bool,
 }
 
 struct Active {
@@ -115,6 +126,47 @@ pub async fn run() -> Result<()> {
     };
     let (typist, typed) = mpsc::unbounded_channel();
 
+    let (overlay_tx, overlay_rx) = mpsc::unbounded_channel();
+    let overlay = if config.ui.show_pill {
+        match OverlayHandle::spawn(languages.clone(), language.clone(), overlay_tx) {
+            Ok(handle) => {
+                tracing::info!("overlay pill ready");
+                Some(handle)
+            }
+            Err(e) => {
+                tracing::info!("overlay pill unavailable (continuing without it): {e:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let (tray_tx, tray_rx) = mpsc::unbounded_channel();
+    let tray = if config.ui.show_tray {
+        match TrayHandle::spawn(
+            languages.clone(),
+            language.clone(),
+            config.hotkeys.dictate.clone(),
+            config.hotkeys.next_language.clone(),
+            data.clone(),
+            tray_tx,
+        )
+        .await
+        {
+            Ok(handle) => {
+                tracing::info!("system tray ready");
+                Some(handle)
+            }
+            Err(e) => {
+                tracing::info!("system tray unavailable (continuing without it): {e:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let shared = Arc::new(Shared {
         store: Store::open(&data)?,
         providers,
@@ -127,13 +179,12 @@ pub async fn run() -> Result<()> {
         typist,
         in_flight: Semaphore::new(IN_FLIGHT),
         pending: AtomicUsize::new(0),
+        recording: AtomicBool::new(false),
+        overlay,
+        tray,
+        sounds: config.ui.sounds,
     });
-    tokio::spawn(run_typist(
-        shared.clone(),
-        typed,
-        chord,
-        config.output.restore_clipboard,
-    ));
+    tokio::spawn(run_typist(typed, chord, config.output.restore_clipboard));
     let keep = Duration::from_secs(u64::from(config.history.keep_days) * 86_400);
     let max_size = config.history.max_size;
     tokio::spawn({
@@ -153,7 +204,10 @@ pub async fn run() -> Result<()> {
 
     tracing::info!("listening on {}", socket.display());
     let current: Arc<Current> = Arc::default();
+    let quit = Arc::new(Notify::new());
     spawn_hotkeys(config.hotkeys.clone(), shared.clone(), current.clone());
+    spawn_overlay_actions(overlay_rx, shared.clone(), current.clone());
+    spawn_tray_actions(tray_rx, shared.clone(), current.clone(), quit.clone());
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     loop {
         tokio::select! {
@@ -163,11 +217,19 @@ pub async fn run() -> Result<()> {
             }
             _ = tokio::signal::ctrl_c() => break,
             _ = terminate.recv() => break,
+            _ = quit.notified() => break,
         }
     }
 
     tracing::info!("shutting down");
+    if let Some(overlay) = &shared.overlay {
+        overlay.shutdown();
+    }
+    if let Some(tray) = &shared.tray {
+        tray.shutdown().await;
+    }
     if let Some(active) = current.lock().await.take() {
+        shared.recording.store(false, Ordering::Relaxed);
         let _ = tokio::task::spawn_blocking(move || active.recorder.stop()).await;
     }
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -225,14 +287,14 @@ async fn handle(request: Request, shared: &Arc<Shared>, current: &Current) -> Re
     match request {
         Request::Toggle => {
             if current.lock().await.is_some() {
-                stop(current, false).await
+                stop(shared, current, false).await
             } else {
                 start(shared, current).await
             }
         }
         Request::Start => start(shared, current).await,
-        Request::Stop => stop(current, false).await,
-        Request::Cancel => stop(current, true).await,
+        Request::Stop => stop(shared, current, false).await,
+        Request::Cancel => stop(shared, current, true).await,
         Request::NextLanguage => {
             let now = shared.language.borrow().clone();
             let at = shared
@@ -243,9 +305,10 @@ async fn handle(request: Request, shared: &Arc<Shared>, current: &Current) -> Re
             set_language(
                 shared,
                 shared.languages[at % shared.languages.len()].clone(),
+                true,
             )
         }
-        Request::SetLanguage { language } => set_language(shared, language),
+        Request::SetLanguage { language } => set_language(shared, language, true),
         Request::Status => Ok(()),
         Request::Retry { id } => {
             shared.store.parts(&id)?;
@@ -293,9 +356,86 @@ fn spawn_hotkeys(keys: crate::config::Hotkeys, shared: Arc<Shared>, current: Arc
     });
 }
 
-fn set_language(shared: &Shared, language: String) -> Result<()> {
+fn spawn_overlay_actions(
+    mut rx: mpsc::UnboundedReceiver<OverlayAction>,
+    shared: Arc<Shared>,
+    current: Arc<Current>,
+) {
+    tokio::spawn(async move {
+        while let Some(action) = rx.recv().await {
+            let res = match action {
+                OverlayAction::Stop => stop(&shared, &current, false).await,
+                OverlayAction::Cancel => stop(&shared, &current, true).await,
+                OverlayAction::SelectLanguage(language) => set_language(&shared, language, false),
+            };
+            if let Err(e) = res {
+                tracing::warn!("overlay action: {e:#}");
+            }
+        }
+    });
+}
+
+fn spawn_tray_actions(
+    mut rx: mpsc::UnboundedReceiver<TrayAction>,
+    shared: Arc<Shared>,
+    current: Arc<Current>,
+    quit: Arc<Notify>,
+) {
+    tokio::spawn(async move {
+        while let Some(action) = rx.recv().await {
+            let res = match action {
+                TrayAction::Toggle => handle(Request::Toggle, &shared, &current).await,
+                TrayAction::Stop => stop(&shared, &current, false).await,
+                TrayAction::Cancel => stop(&shared, &current, true).await,
+                TrayAction::NextLanguage => handle(Request::NextLanguage, &shared, &current).await,
+                TrayAction::SelectLanguage(language) => set_language(&shared, language, true),
+                TrayAction::CopyText(text) => {
+                    tokio::task::spawn_blocking(move || crate::output::copy_to_clipboard(&text))
+                        .await
+                        .unwrap_or_else(|e| Err(anyhow!("{e}")))
+                }
+                TrayAction::Quit => {
+                    quit.notify_one();
+                    break;
+                }
+            };
+            if let Err(e) = res {
+                tracing::warn!("tray action: {e:#}");
+            }
+        }
+    });
+}
+
+fn sync_pill(shared: &Shared) {
+    let state = if shared.recording.load(Ordering::Relaxed) {
+        PillState::Listening
+    } else if shared.pending.load(Ordering::Relaxed) > 0 {
+        PillState::Processing
+    } else {
+        PillState::Idle
+    };
+    if let Some(overlay) = &shared.overlay {
+        overlay.set_state(state);
+    }
+    if let Some(tray) = shared.tray.clone() {
+        tokio::spawn(async move {
+            tray.set_state(state).await;
+        });
+    }
+}
+
+fn set_language(shared: &Shared, language: String, flash: bool) -> Result<()> {
     tracing::info!("language: {language}");
     shared.language.send_replace(language.clone());
+    if let Some(overlay) = &shared.overlay {
+        overlay.set_language(language.clone(), flash);
+    }
+    if let Some(tray) = shared.tray.clone() {
+        let lang = language.clone();
+        tokio::spawn(async move {
+            tray.set_language(lang).await;
+        });
+    }
     let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
     state.language = Some(language);
     state.save_to(&State::path())
@@ -315,13 +455,14 @@ async fn start(shared: &Arc<Shared>, current: &Current) -> Result<()> {
     }
     let dictation = shared.store.begin()?;
     let (parts_tx, parts_rx) = mpsc::unbounded_channel();
+    let level_out = shared.overlay.as_ref().map(OverlayHandle::level_slot);
     let started = tokio::task::spawn_blocking({
         let (params, model, live) = (
             shared.params,
             shared.vad_model.clone(),
             dictation.live_audio(),
         );
-        move || Recorder::start(params, &model, live, parts_tx)
+        move || Recorder::start(params, &model, live, parts_tx, level_out)
     })
     .await?;
     let recorder = match started {
@@ -339,11 +480,16 @@ async fn start(shared: &Arc<Shared>, current: &Current) -> Result<()> {
         recorder,
         cancelled: cancelled.clone(),
     });
+    shared.recording.store(true, Ordering::Relaxed);
+    sync_pill(shared);
+    if shared.sounds {
+        sound::play(Cue::Start);
+    }
     tokio::spawn(pipeline(shared.clone(), dictation, parts_rx, cancelled));
     Ok(())
 }
 
-async fn stop(current: &Current, cancel: bool) -> Result<()> {
+async fn stop(shared: &Shared, current: &Current, cancel: bool) -> Result<()> {
     let Some(active) = current.lock().await.take() else {
         return Ok(());
     };
@@ -353,14 +499,20 @@ async fn stop(current: &Current, cancel: bool) -> Result<()> {
         if cancel { "cancelled" } else { "stopped" }
     );
     active.cancelled.store(cancel, Ordering::Relaxed);
-    tokio::task::spawn_blocking(move || {
+    shared.recording.store(false, Ordering::Relaxed);
+    if shared.sounds {
+        sound::play(if cancel { Cue::Cancel } else { Cue::Stop });
+    }
+    let res = tokio::task::spawn_blocking(move || {
         if cancel {
             active.recorder.cancel()
         } else {
             active.recorder.stop()
         }
     })
-    .await?
+    .await?;
+    sync_pill(shared);
+    res
 }
 
 /// Saves, transcribes and types the parts of one dictation as they are cut.
@@ -388,6 +540,7 @@ async fn pipeline(
                     first = false;
                 }
                 shared.pending.fetch_sub(1, Ordering::Relaxed);
+                sync_pill(&shared);
             }
         }
     });
@@ -396,6 +549,7 @@ async fn pipeline(
     while let Some(part) = parts.recv().await {
         seq += 1;
         shared.pending.fetch_add(1, Ordering::Relaxed);
+        sync_pill(&shared);
         // Bound now, when the part is cut and sent: a switch while speaking
         // applies to the sentence being spoken.
         let language = Some(shared.language.borrow().clone()).filter(|l| l != "auto");
@@ -613,43 +767,24 @@ struct Typed {
     text: String,
 }
 
-/// Types parts in the order they arrive. With key access each part is pasted
-/// and the selections are put back once pastes pause; without it the
-/// clipboard holds the whole dictation so far.
-///
-/// Key access is asked for here, in the background, so a permission dialog
-/// left open never blocks the daemon: parts wait in the queue meanwhile.
-async fn run_typist(
-    shared: Arc<Shared>,
-    rx: mpsc::UnboundedReceiver<Typed>,
-    chord: Option<Vec<i32>>,
-    restore: bool,
-) {
+/// Types parts in the order they arrive. With a silent key backend
+/// (Wayland virtual-keyboard or `/dev/uinput`) each part is put on the
+/// clipboard and pasted, then the selections are restored once pastes pause.
+/// Without key injection (or when `output.paste = "none"`), the clipboard
+/// holds the whole dictation so far.
+async fn run_typist(rx: mpsc::UnboundedReceiver<Typed>, chord: Option<Vec<u32>>, restore: bool) {
     let Some(chord) = chord else {
+        tracing::info!("output.paste = none; dictated text goes to the clipboard");
         return copy_parts(rx).await;
     };
-    let mut state = shared
-        .state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    match Keyboard::connect(&mut state).await {
-        Ok(keyboard) => {
-            {
-                let mut saved = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                saved.remote_desktop_token = state.remote_desktop_token.take();
-                if let Err(e) = saved.save_to(&State::path()) {
-                    tracing::warn!("saving state: {e:#}");
-                }
-            }
-            paste_parts(rx, keyboard, chord, restore).await
+    match tokio::task::spawn_blocking(Keyboard::connect).await {
+        Ok(Ok(keyboard)) => paste_parts(rx, keyboard, chord, restore).await,
+        Ok(Err(e)) => {
+            tracing::warn!("cannot press paste keys, text will only reach the clipboard: {e:#}");
+            copy_parts(rx).await
         }
         Err(e) => {
-            tracing::warn!("cannot press keys, text will only reach the clipboard: {e:#}");
-            notify(
-                "imla can only copy",
-                &format!("{e:#}. Dictated text goes to the clipboard."),
-            );
+            tracing::warn!("keyboard task panicked, falling back to clipboard-only: {e:#}");
             copy_parts(rx).await
         }
     }
@@ -657,8 +792,8 @@ async fn run_typist(
 
 async fn paste_parts(
     mut rx: mpsc::UnboundedReceiver<Typed>,
-    keyboard: Keyboard,
-    chord: Vec<i32>,
+    mut keyboard: Keyboard,
+    chord: Vec<u32>,
     restore: bool,
 ) {
     let mut saved: Option<Saved> = None;
@@ -687,8 +822,18 @@ async fn paste_parts(
             tracing::error!("clipboard: {e:#}");
             continue;
         }
-        if let Err(e) = keyboard.press(&chord).await {
+        let keys = chord.clone();
+        let (kb, pressed) = tokio::task::spawn_blocking(move || {
+            let res = keyboard.press(&keys);
+            (keyboard, res)
+        })
+        .await
+        .expect("keyboard task should not panic");
+        keyboard = kb;
+        if let Err(e) = pressed {
             tracing::error!("pressing the paste keys: {e:#}");
+            // Leave the dictated text on the clipboard instead of clobbering it.
+            saved = None;
         }
         tokio::time::sleep(PASTE_SETTLE).await;
     }
@@ -715,7 +860,7 @@ fn notify(summary: &str, body: &str) {
     tokio::task::spawn_blocking(move || {
         let shown = notify_rust::Notification::new()
             .appname("imla")
-            .icon("audio-input-microphone")
+            .icon(crate::APP_ID)
             .summary(&summary)
             .body(&body)
             .show();

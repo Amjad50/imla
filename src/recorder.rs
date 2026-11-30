@@ -31,6 +31,8 @@ struct Shared {
     discard_tail: AtomicBool,
     /// RMS of the latest audio, as `f32` bits.
     level: AtomicU32,
+    /// Optional external loudness mirror (e.g. for the overlay waveform).
+    level_out: Option<Arc<AtomicU32>>,
 }
 
 impl Recorder {
@@ -41,8 +43,12 @@ impl Recorder {
         vad_model: &Path,
         live: PathBuf,
         parts: UnboundedSender<Part>,
+        level_out: Option<Arc<AtomicU32>>,
     ) -> Result<Self> {
-        let shared = Arc::<Shared>::default();
+        let shared = Arc::new(Shared {
+            level_out,
+            ..Shared::default()
+        });
         let (ready_tx, ready_rx) = mpsc::channel();
         let vad = Vad::new(vad_model)?;
         let thread = std::thread::Builder::new()
@@ -155,7 +161,11 @@ fn record(
             continue;
         };
         let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32).sqrt();
-        shared.level.store(rms.to_bits(), Ordering::Relaxed);
+        let bits = rms.to_bits();
+        shared.level.store(bits, Ordering::Relaxed);
+        if let Some(out) = &shared.level_out {
+            out.store(bits, Ordering::Relaxed);
+        }
         for s in &samples {
             file.write_all(&crate::audio::to_i16(*s).to_le_bytes())?;
         }
@@ -164,6 +174,9 @@ fn record(
     }
     drop(stream);
     shared.level.store(0, Ordering::Relaxed);
+    if let Some(out) = &shared.level_out {
+        out.store(0, Ordering::Relaxed);
+    }
     if !shared.discard_tail.load(Ordering::Relaxed) {
         // What the callback had already delivered still belongs to the dictation.
         let rest: Vec<f32> = rx.try_iter().flatten().collect();

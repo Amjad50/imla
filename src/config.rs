@@ -17,6 +17,7 @@ pub struct Config {
     /// `[provider.<name>]`: settings per provider, named in `transcription.providers`.
     pub provider: BTreeMap<String, Provider>,
     pub output: Output,
+    pub ui: Ui,
     pub history: History,
 }
 
@@ -154,6 +155,27 @@ impl Default for Output {
         Self {
             paste: "shift+insert".into(),
             restore_clipboard: true,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Ui {
+    /// Show the floating dictation pill while recording or switching languages.
+    pub show_pill: bool,
+    /// Show a StatusNotifierItem system tray icon.
+    pub show_tray: bool,
+    /// Play subtle chimes when starting, stopping, or cancelling dictation.
+    pub sounds: bool,
+}
+
+impl Default for Ui {
+    fn default() -> Self {
+        Self {
+            show_pill: true,
+            show_tray: true,
+            sounds: true,
         }
     }
 }
