@@ -226,6 +226,62 @@ pub fn strip_fillers(text: &str, extra: &[String]) -> String {
     }
 }
 
+/// Removes overlapping leading words from `next` that already appeared at the
+/// end of `prev` (used when a forced `max_part` split retained overlapping
+/// audio so Whisper could hear full word context across the cut).
+pub fn strip_overlap(prev: &str, next: &str) -> String {
+    let prev_tokens: Vec<&str> = prev.split_whitespace().collect();
+    let next_tokens: Vec<&str> = next.split_whitespace().collect();
+    if prev_tokens.is_empty() || next_tokens.is_empty() {
+        return next.trim().to_owned();
+    }
+
+    let prev_norm: Vec<String> = prev_tokens.iter().map(|t| normalize_token(t)).collect();
+    let next_norm: Vec<String> = next_tokens.iter().map(|t| normalize_token(t)).collect();
+    let max_k = prev_norm.len().min(next_norm.len()).min(16);
+
+    // 1. Exact suffix/prefix match (longest first).
+    let mut drop_n = 0usize;
+    for k in (1..=max_k).rev() {
+        let p_slice = &prev_norm[prev_norm.len() - k..];
+        let n_slice = &next_norm[..k];
+        if p_slice == n_slice && n_slice.iter().all(|w| !w.is_empty()) {
+            drop_n = k;
+            break;
+        }
+    }
+
+    // 2. Tolerance for 1 clipped/drifted word right at the cut edge:
+    // match `prev[len - k - 1 .. len - 1]` against `next[0 .. k]` (requiring
+    // at least 2 consecutive matching words) and drop `k + 1` tokens if the
+    // following word in `next` shares a prefix with the clipped trailing word
+    // of `prev`, or drop `k` tokens otherwise.
+    if drop_n == 0 && prev_norm.len() >= 3 && next_norm.len() >= 2 {
+        let max_shift = (prev_norm.len() - 1).min(next_norm.len()).min(16);
+        for k in (2..=max_shift).rev() {
+            let p_slice = &prev_norm[prev_norm.len() - 1 - k..prev_norm.len() - 1];
+            let n_slice = &next_norm[..k];
+            if p_slice == n_slice && n_slice.iter().all(|w| !w.is_empty()) {
+                let tail = &prev_norm[prev_norm.len() - 1];
+                let clipped_match = next_norm.get(k).is_some_and(|w| {
+                    !tail.is_empty()
+                        && (w.starts_with(tail.as_str()) || tail.starts_with(w.as_str()))
+                });
+                drop_n = if clipped_match { k + 1 } else { k };
+                break;
+            }
+        }
+    }
+
+    if drop_n == 0 {
+        return next.trim().to_owned();
+    }
+    if drop_n >= next_tokens.len() {
+        return String::new();
+    }
+    repair_punctuation(&next_tokens[drop_n..].join(" "))
+}
+
 /// If a stripped filler ended with sentence-ending punctuation (`.`, `?`, `!`),
 /// transfer it onto the previous word (replacing any trailing comma) and mark
 /// the next word to be capitalized.
@@ -450,6 +506,36 @@ mod tests {
         assert_eq!(
             clean_transcript(&t("هذا يعني رائع", Some(0.05), Some(-0.2)), &cfg),
             "هذا رائع"
+        );
+    }
+
+    #[test]
+    fn strips_overlapped_boundary_words_across_forced_splits() {
+        assert_eq!(
+            strip_overlap("we are going to build this", "build this feature today"),
+            "feature today"
+        );
+        // Punctuation & case differences at the boundary still match cleanly.
+        assert_eq!(
+            strip_overlap("Hello world.", "World, how are you?"),
+            "how are you?"
+        );
+        // Arabic overlap.
+        assert_eq!(
+            strip_overlap("مرحبا بكم في هذا", "في هذا المشروع الجديد"),
+            "المشروع الجديد"
+        );
+        // Clipped trailing word right at the cut edge.
+        assert_eq!(
+            strip_overlap("I was going to the stor", "going to the store today"),
+            "today"
+        );
+        // Entire second part already covered -> empty.
+        assert_eq!(strip_overlap("one two three", "two three"), "");
+        // Unrelated text stays untouched.
+        assert_eq!(
+            strip_overlap("first sentence.", "second sentence."),
+            "second sentence."
         );
     }
 }

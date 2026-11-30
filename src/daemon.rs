@@ -547,17 +547,30 @@ async fn pipeline(
     cancelled: Arc<AtomicBool>,
 ) {
     let (order_tx, mut order_rx) =
-        mpsc::unbounded_channel::<tokio::task::JoinHandle<Option<String>>>();
+        mpsc::unbounded_channel::<(bool, tokio::task::JoinHandle<Option<String>>)>();
     let typer = tokio::spawn({
         let (shared, cancelled) = (shared.clone(), cancelled.clone());
         let id = dictation.id.clone();
         async move {
             let mut first = true;
-            while let Some(part) = order_rx.recv().await {
-                let text = part.await.ok().flatten().filter(|t| !t.is_empty());
+            let mut prev_text = String::new();
+            while let Some((overlapped, part)) = order_rx.recv().await {
+                let text = part
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|t| {
+                        if overlapped && !prev_text.is_empty() {
+                            clean::strip_overlap(&prev_text, &t)
+                        } else {
+                            t
+                        }
+                    })
+                    .filter(|t| !t.is_empty());
                 if let Some(text) = text
                     && !cancelled.load(Ordering::Relaxed)
                 {
+                    prev_text = text.clone();
                     let text = if first { text } else { format!(" {text}") };
                     let dictation = id.clone();
                     let _ = shared.typist.send(Typed { dictation, text });
@@ -574,6 +587,7 @@ async fn pipeline(
         seq += 1;
         shared.pending.fetch_add(1, Ordering::Relaxed);
         sync_pill(&shared);
+        let overlapped = part.overlapped;
         // Bound now, when the part is cut and sent: a switch while speaking
         // applies to the sentence being spoken.
         let language = Some(shared.language.borrow().clone()).filter(|l| l != "auto");
@@ -591,7 +605,7 @@ async fn pipeline(
                 transcribe_part(&shared, &id, seq, flac, language.as_deref()).await
             }
         });
-        let _ = order_tx.send(job);
+        let _ = order_tx.send((overlapped, job));
     }
     drop(order_tx);
     let _ = typer.await;

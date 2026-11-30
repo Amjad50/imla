@@ -89,7 +89,7 @@ impl Default for Segmentation {
     fn default() -> Self {
         Self {
             pause: Duration::from_secs(1),
-            max_part: Duration::from_secs(45),
+            max_part: Duration::from_secs(180),
         }
     }
 }
@@ -351,6 +351,7 @@ mod tests {
         let c: Config = toml::from_str("").unwrap();
         assert_eq!(c.hotkeys.dictate, "F9");
         assert_eq!(c.segmentation.pause, Duration::from_secs(1));
+        assert_eq!(c.segmentation.max_part, Duration::from_secs(180));
         assert_eq!(c.transcription.providers, ["groq"]);
         assert_eq!(c.history.max_size, 2 << 30);
     }

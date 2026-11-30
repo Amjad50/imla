@@ -113,20 +113,29 @@ pub struct Params {
     pub min_speech: usize,
     /// Frames kept around the speech on both sides.
     pub pad: usize,
-    /// A part over `max_part` is cut at the quietest of its last this-many frames.
+    /// A part over `max_part` searches this many trailing frames for the quietest valley.
     pub search: usize,
+    /// Frames of audio overlap kept on forced `max_part` splits so Whisper hears full
+    /// word context across the cut (deduplicated at the text boundary).
+    pub overlap: usize,
 }
 
 impl Params {
     pub fn new(pause: Duration, max_part: Duration) -> Self {
+        let max_part = frames(max_part).max(frames(Duration::from_secs(2)));
+        let search = frames(Duration::from_secs(15)).min(max_part / 2).max(1);
+        let overlap = frames(Duration::from_millis(1500))
+            .min(search / 2)
+            .min(max_part / 4);
         Self {
             threshold: 0.5,
             neg_threshold: 0.35,
             pause: frames(pause).max(1),
-            max_part: frames(max_part).max(frames(Duration::from_secs(2))),
+            max_part,
             min_speech: frames(Duration::from_millis(250)),
             pad: frames(Duration::from_millis(200)),
-            search: frames(Duration::from_secs(5)),
+            search,
+            overlap,
         }
     }
 }
@@ -136,6 +145,9 @@ pub struct Part {
     /// Offset of the first sample from the start of the dictation.
     pub start: Duration,
     pub samples: Vec<f32>,
+    /// True when this part starts with overlapped audio from a forced `max_part`
+    /// split of the previous part, so its leading words should be deduplicated.
+    pub overlapped: bool,
 }
 
 impl Part {
@@ -151,9 +163,13 @@ pub struct Segmenter {
     /// Frames kept: the current part, or the pre-roll while idle.
     samples: Vec<f32>,
     probs: Vec<f32>,
+    /// Per-frame RMS loudness for valley scoring during forced splits.
+    rms: Vec<f32>,
     /// Absolute index of the first kept frame.
     first: usize,
     speech: Option<Speech>,
+    /// True when the buffered head overlaps the tail of the previous part.
+    next_overlapped: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -170,8 +186,10 @@ impl Segmenter {
             p,
             samples: Vec::new(),
             probs: Vec::new(),
+            rms: Vec::new(),
             first: 0,
             speech: None,
+            next_overlapped: false,
         }
     }
 
@@ -182,8 +200,10 @@ impl Segmenter {
     /// Adds one frame; returns a part when this frame completes one.
     pub fn push(&mut self, frame: &[f32], prob: f32) -> Option<Part> {
         let at = self.next();
+        let energy = (frame.iter().map(|s| s * s).sum::<f32>() / frame.len().max(1) as f32).sqrt();
         self.samples.extend_from_slice(frame);
         self.probs.push(prob);
+        self.rms.push(energy);
 
         let Some(mut speech) = self.speech else {
             if prob >= self.p.threshold {
@@ -223,26 +243,47 @@ impl Segmenter {
     /// Closes the part `pad` frames after its last voiced frame.
     fn end_part(&mut self, speech: Speech) -> Option<Part> {
         let end = (speech.last_voiced + 1 + self.p.pad).min(self.next());
-        let part = self.take(end, speech.voiced);
+        let part = self.take(end, speech.voiced, 0);
         self.speech = None;
+        self.next_overlapped = false;
         let keep_from = self.probs.len().saturating_sub(self.p.pad);
         self.drop_front(keep_from);
         part
     }
 
-    /// The part reached `max_part` while still speaking: cut at the quietest
-    /// frame near its end and keep going with the rest.
+    /// The part reached `max_part` while still speaking: find the quietest
+    /// ~160 ms valley in the trailing `search` window, emit up to that cut,
+    /// and retain `overlap` frames before the cut for the next part.
     fn split(&mut self) -> Option<Part> {
         let len = self.probs.len();
         let from = len.saturating_sub(self.p.search).max(1);
+        let max_rms = self.rms[from..len].iter().copied().fold(0.0f32, f32::max);
+        let score_at = |center: usize| -> f32 {
+            // 5-frame (~160 ms) rolling valley combining VAD prob + normalized RMS.
+            let lo = center.saturating_sub(2).max(from);
+            let hi = (center + 3).min(len);
+            let count = (hi - lo).max(1) as f32;
+            let avg_prob: f32 = self.probs[lo..hi].iter().sum::<f32>() / count;
+            let avg_rms: f32 = if max_rms > 1e-6 {
+                self.rms[lo..hi].iter().sum::<f32>() / (count * max_rms)
+            } else {
+                0.0
+            };
+            avg_prob + 0.25 * avg_rms
+        };
         let cut = (from..len)
-            .min_by(|&a, &b| self.probs[a].total_cmp(&self.probs[b]).then(b.cmp(&a)))
+            .min_by(|&a, &b| score_at(a).total_cmp(&score_at(b)).then(b.cmp(&a)))
             .unwrap_or(len);
+
         let voiced = self.probs[..cut]
             .iter()
             .filter(|&&p| p >= self.p.threshold)
             .count();
-        let part = self.take(self.first + cut, voiced);
+        // Always advance by at least 1 frame so the segmenter cannot stall.
+        let overlap = self.p.overlap.min(cut.saturating_sub(1));
+        let part = self.take(self.first + cut, voiced, overlap);
+        self.next_overlapped = part.is_some() && overlap > 0;
+
         let rest_voiced = self
             .probs
             .iter()
@@ -260,23 +301,29 @@ impl Segmenter {
         part
     }
 
-    /// Removes the kept frames before absolute index `end` and returns them as
-    /// a part, unless they hold too little speech.
-    fn take(&mut self, end: usize, voiced: usize) -> Option<Part> {
+    /// Emits frames before absolute index `end` and advances the buffer to
+    /// `end - overlap` (keeping `overlap` trailing frames for the next part).
+    fn take(&mut self, end: usize, voiced: usize, overlap: usize) -> Option<Part> {
         let start = self.first;
         let n = end - start;
-        let samples: Vec<f32> = self.samples.drain(..n * FRAME).collect();
-        self.probs.drain(..n);
-        self.first = end;
+        let samples = self.samples[..n * FRAME].to_vec();
+        let advance = n.saturating_sub(overlap);
+        self.samples.drain(..advance * FRAME);
+        self.probs.drain(..advance);
+        self.rms.drain(..advance);
+        self.first += advance;
+        let overlapped = self.next_overlapped;
         (voiced >= self.p.min_speech).then(|| Part {
             start: Duration::from_secs_f64((start * FRAME) as f64 / RATE as f64),
             samples,
+            overlapped,
         })
     }
 
     fn drop_front(&mut self, n: usize) {
         self.samples.drain(..n * FRAME);
         self.probs.drain(..n);
+        self.rms.drain(..n);
         self.first += n;
     }
 }
@@ -294,6 +341,7 @@ mod tests {
             min_speech: 3,
             pad: 2,
             search: 20,
+            overlap: 0,
         }
     }
 
@@ -356,16 +404,32 @@ mod tests {
     }
 
     #[test]
-    fn over_long_speech_is_cut_at_its_quietest_frame() {
+    fn over_long_speech_is_cut_at_its_quietest_valley_with_overlap() {
         let mut p = probs(&[(0.9, 150), (0.0, 30)]);
-        p[90] = 0.2; // a dip inside the last `search` frames before frame 100
-        let parts = run(params(), &p);
-        assert_eq!(parts, [(0, 89), (90, 151)]);
+        // A 5-frame quiet breath valley centered at frame 90.
+        p[88..=92].fill(0.2);
+        let mut cfg = params();
+        cfg.overlap = 5;
+        let mut seg = Segmenter::new(cfg);
+        let mut parts = Vec::new();
+        for (i, &prob) in p.iter().enumerate() {
+            parts.extend(seg.push(&[i as f32; FRAME], prob));
+        }
+        parts.extend(seg.finish());
+        assert_eq!(parts.len(), 2);
+        assert!(!parts[0].overlapped);
+        assert!(parts[1].overlapped);
+        let first_end = parts[0].samples.chunks(FRAME).last().unwrap()[0] as usize;
+        let second_start = parts[1].samples.chunks(FRAME).next().unwrap()[0] as usize;
+        assert!((87..=92).contains(&first_end), "cut at {first_end}");
+        assert_eq!(second_start, first_end + 1 - 5);
     }
 
     #[test]
     fn parts_never_exceed_max_part() {
-        let parts = run(params(), &probs(&[(0.9, 450)]));
+        let mut cfg = params();
+        cfg.overlap = 5;
+        let parts = run(cfg, &probs(&[(0.9, 450)]));
         assert!(parts.iter().all(|&(a, b)| b - a < 100), "{parts:?}");
         assert_eq!(parts.first().unwrap().0, 0);
         assert_eq!(parts.last().unwrap().1, 449);
