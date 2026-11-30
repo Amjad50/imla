@@ -225,6 +225,53 @@ impl Store {
         Ok(())
     }
 
+    /// Dictations a crash interrupted (their `live.pcm` is still there), each
+    /// with where its saved parts end. Their unfinished parts are marked
+    /// failed, so `imla retry` can pick them up.
+    pub fn interrupted(&self) -> Result<Vec<(Dictation, Duration)>> {
+        let mut found = Vec::new();
+        let days = self.root.join("dictations");
+        for day in std::fs::read_dir(&days).into_iter().flatten().flatten() {
+            for dir in std::fs::read_dir(day.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                let live = dir.path().join("live.pcm");
+                let Ok(meta) = std::fs::metadata(&live) else {
+                    continue;
+                };
+                let id = dir.file_name().to_string_lossy().into_owned();
+                let db = self.db();
+                db.execute(
+                    "UPDATE parts SET status = 'failed', error = 'interrupted'
+                     WHERE dictation_id = ?1 AND status = 'pending'",
+                    [&id],
+                )?;
+                let end_ms: Option<i64> = db.query_row(
+                    "SELECT max(end_ms) FROM parts WHERE dictation_id = ?1",
+                    [&id],
+                    |r| r.get(0),
+                )?;
+                let started_at = meta
+                    .created()
+                    .or_else(|_| meta.modified())
+                    .ok()
+                    .and_then(|t| Timestamp::try_from(t).ok())
+                    .unwrap_or_else(Timestamp::now);
+                found.push((
+                    Dictation {
+                        id,
+                        dir: dir.path(),
+                        started_at,
+                    },
+                    Duration::from_millis(end_ms.unwrap_or(0) as u64),
+                ));
+            }
+        }
+        Ok(found)
+    }
+
     /// Most recent first.
     pub fn list(&self, limit: u32) -> Result<Vec<DictationRow>> {
         let db = self.db();

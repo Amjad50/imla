@@ -20,3 +20,10 @@ pub fn state_dir() -> PathBuf {
 pub fn data_dir() -> PathBuf {
     under(dirs::data_dir(), ".local/share")
 }
+
+/// The daemon's control socket.
+pub fn socket() -> PathBuf {
+    dirs::runtime_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("imla.sock")
+}

@@ -138,6 +138,16 @@ pub fn set_selections(text: &str) -> Result<()> {
         .map_err(|e| anyhow!("setting the clipboard: {e}"))
 }
 
+/// Puts `text` on the clipboard to stay (unlike a paste, managers may keep it).
+pub fn copy_to_clipboard(text: &str) -> Result<()> {
+    copy::Options::new()
+        .copy(
+            copy::Source::Bytes(text.as_bytes().into()),
+            copy::MimeType::Text,
+        )
+        .map_err(|e| anyhow!("setting the clipboard: {e}"))
+}
+
 /// What the selections held before dictating, to put back afterwards.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Saved {

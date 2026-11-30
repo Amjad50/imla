@@ -144,7 +144,7 @@ impl Secret {
 #[serde(default, deny_unknown_fields)]
 pub struct Output {
     /// Keys that paste. Shift+Insert pastes the clipboard in GUI apps and the
-    /// primary selection in terminals; imla fills both.
+    /// primary selection in terminals; imla fills both. `none` only copies.
     pub paste: String,
     pub restore_clipboard: bool,
 }
