@@ -16,6 +16,8 @@ pub struct Config {
     pub transcription: Transcription,
     /// `[provider.<name>]`: settings per provider, named in `transcription.providers`.
     pub provider: BTreeMap<String, Provider>,
+    pub cleanup: Cleanup,
+    pub polish: Polish,
     pub output: Output,
     pub ui: Ui,
     pub history: History,
@@ -39,18 +41,36 @@ impl Default for Hotkeys {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Languages {
     /// What `next-language` steps through; `auto` lets the provider detect it.
     pub list: Vec<String>,
+    /// Optional per-language Whisper prompts (keyed by `"en"`, `"ar"`, `"auto"`, ...).
+    pub prompts: BTreeMap<String, String>,
 }
 
 impl Default for Languages {
     fn default() -> Self {
         Self {
             list: vec!["auto".into(), "en".into()],
+            prompts: BTreeMap::new(),
         }
+    }
+}
+
+impl Languages {
+    /// Returns the configured Whisper prompt for `language` (`None` = `"auto"`),
+    /// falling back from regional tags like `"en-us"` to `"en"`.
+    pub fn prompt_for(&self, language: Option<&str>) -> Option<&str> {
+        let key = language.unwrap_or("auto");
+        let direct = self.prompts.get(key).map(String::as_str);
+        let base = direct.or_else(|| {
+            key.split(['-', '_'])
+                .next()
+                .and_then(|b| self.prompts.get(b).map(String::as_str))
+        });
+        base.map(str::trim).filter(|s| !s.is_empty())
     }
 }
 
@@ -138,6 +158,56 @@ impl Secret {
             bail!("the secret is empty");
         }
         Ok(value)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Cleanup {
+    /// Drop Whisper silence/subtitle hallucinations and low-confidence ghosts.
+    pub filter_hallucinations: bool,
+    /// Strip standalone vocal hesitation fillers ("um", "uh", "erm", "امم", ...).
+    pub filter_fillers: bool,
+    /// Additional user-configured filler words or short phrases to strip.
+    pub extra_fillers: Vec<String>,
+}
+
+impl Default for Cleanup {
+    fn default() -> Self {
+        Self {
+            filter_hallucinations: true,
+            filter_fillers: true,
+            extra_fillers: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Polish {
+    /// Run an optional fast LLM cleanup pass after transcription.
+    pub enabled: bool,
+    /// Provider section to inherit `base_url` and `api_key` from (default: first provider / `"groq"`).
+    pub provider: Option<String>,
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    pub api_key: Option<Secret>,
+    #[serde(deserialize_with = "duration")]
+    pub timeout: Duration,
+    pub system_prompt: Option<String>,
+}
+
+impl Default for Polish {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: None,
+            base_url: None,
+            model: None,
+            api_key: None,
+            timeout: Duration::from_secs(4),
+            system_prompt: None,
+        }
     }
 }
 
@@ -317,6 +387,37 @@ mod tests {
     fn typos_are_errors_not_silently_ignored() {
         assert!(toml::from_str::<Config>("[segmentation]\npuase = \"1s\"").is_err());
         assert!(toml::from_str::<Config>("[segmentation]\npause = \"1 sec\"").is_err());
+    }
+
+    #[test]
+    fn prompts_cleanup_and_polish_parse() {
+        let c: Config = toml::from_str(
+            r#"
+            [languages]
+            list = ["auto", "en", "ar"]
+            [languages.prompts]
+            en = "Technical dictation."
+            ar = "إملاء تقني."
+            [cleanup]
+            filter_hallucinations = true
+            filter_fillers = true
+            extra_fillers = ["you know"]
+            [polish]
+            enabled = true
+            model = "llama-3.1-8b-instant"
+            timeout = "3s"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            c.languages.prompt_for(Some("en-us")),
+            Some("Technical dictation.")
+        );
+        assert_eq!(c.languages.prompt_for(Some("ar")), Some("إملاء تقني."));
+        assert_eq!(c.languages.prompt_for(None), None);
+        assert_eq!(c.cleanup.extra_fillers, ["you know"]);
+        assert!(c.polish.enabled);
+        assert_eq!(c.polish.timeout, Duration::from_secs(3));
     }
 
     #[test]

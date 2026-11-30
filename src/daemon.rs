@@ -15,11 +15,13 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, Notify, Semaphore, mpsc, watch};
 
-use crate::config::Config;
+use crate::clean;
+use crate::config::{Cleanup, Config, Languages};
 use crate::hotkeys::Action;
 use crate::ipc::{Reply, Request, Status};
 use crate::output::{Keyboard, Saved, parse_chord, set_selections};
 use crate::overlay::{OverlayAction, OverlayHandle, PillState};
+use crate::polish::Polisher;
 use crate::recorder::Recorder;
 use crate::sound::{self, Cue};
 use crate::state::State;
@@ -47,6 +49,9 @@ struct Shared {
     vad_model: PathBuf,
     params: vad::Params,
     languages: Vec<String>,
+    language_config: Languages,
+    cleanup: Cleanup,
+    polisher: Option<Polisher>,
     language: watch::Sender<String>,
     state: std::sync::Mutex<State>,
     typist: mpsc::UnboundedSender<Typed>,
@@ -167,6 +172,22 @@ pub async fn run() -> Result<()> {
         None
     };
 
+    let polisher = match Polisher::from_config(
+        &config.polish,
+        &config.provider,
+        config.transcription.providers.first().map(String::as_str),
+    ) {
+        Ok(Some(p)) => {
+            tracing::info!("polish enabled ({})", p.model());
+            Some(p)
+        }
+        Ok(None) => None,
+        Err(e) => {
+            tracing::warn!("polish disabled: {e:#}");
+            None
+        }
+    };
+
     let shared = Arc::new(Shared {
         store: Store::open(&data)?,
         providers,
@@ -174,6 +195,9 @@ pub async fn run() -> Result<()> {
         vad_model: vad::model_file(&data)?,
         params: vad::Params::new(config.segmentation.pause, config.segmentation.max_part),
         languages,
+        language_config: config.languages.clone(),
+        cleanup: config.cleanup.clone(),
+        polisher,
         language: watch::channel(language).0,
         state: std::sync::Mutex::new(state),
         typist,
@@ -596,7 +620,8 @@ async fn save_part(
     Ok(flac)
 }
 
-/// Transcribes one saved part, recording the outcome; `None` if it failed.
+/// Transcribes one saved part, runs text cleanup and optional LLM polish,
+/// records raw + cleaned text in history, and returns `None` if failed or filtered.
 async fn transcribe_part(
     shared: &Shared,
     id: &str,
@@ -606,24 +631,37 @@ async fn transcribe_part(
 ) -> Option<String> {
     let _permit = shared.in_flight.acquire().await.ok()?;
     let began = Instant::now();
-    match transcribe(&shared.providers, flac, language).await {
+    let prompt = shared.language_config.prompt_for(language);
+    match transcribe(&shared.providers, flac, language, prompt).await {
         Ok((name, model, transcript, attempts)) => {
+            let mut text = clean::clean_transcript(&transcript, &shared.cleanup);
+            if !text.is_empty()
+                && let Some(polisher) = &shared.polisher
+            {
+                text = polisher.polish(&text, language).await;
+            }
             let done = Done {
                 provider: &name,
                 model: &model,
                 transcript: &transcript,
+                text: &text,
                 attempts,
                 latency: began.elapsed(),
             };
             if let Err(e) = shared.store.part_done(id, seq, &done) {
                 tracing::error!("recording part {seq} of {id}: {e:#}");
             }
-            tracing::info!(
-                "part {seq} of {id} in {:?}: {:?}",
-                began.elapsed(),
-                transcript.text
-            );
-            Some(transcript.text)
+            if text.is_empty() {
+                tracing::info!(
+                    "part {seq} of {id} filtered in {:?} (raw: {:?})",
+                    began.elapsed(),
+                    transcript.text
+                );
+                None
+            } else {
+                tracing::info!("part {seq} of {id} in {:?}: {:?}", began.elapsed(), text);
+                Some(text)
+            }
         }
         Err((message, attempts)) => {
             tracing::error!("part {seq} of {id} failed: {message}");
@@ -645,13 +683,14 @@ async fn transcribe(
     providers: &[(String, OpenAi)],
     flac: Vec<u8>,
     language: Option<&str>,
+    prompt: Option<&str>,
 ) -> Result<(String, String, Transcript, u32), (String, u32)> {
     let mut attempts = 0;
     let mut last = String::from("no provider");
     for (name, provider) in providers {
         for attempt in 0..ATTEMPTS {
             attempts += 1;
-            match provider.transcribe(flac.clone(), language).await {
+            match provider.transcribe(flac.clone(), language, prompt).await {
                 Ok(t) => return Ok((name.clone(), provider.model().to_owned(), t, attempts)),
                 Err(e) => {
                     tracing::warn!("{name}: {e}");

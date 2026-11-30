@@ -4,6 +4,7 @@
 pub const APP_ID: &str = "io.github.amjad50.imla";
 
 pub mod audio;
+pub mod clean;
 pub mod config;
 pub mod daemon;
 pub mod hotkeys;
@@ -12,6 +13,7 @@ pub mod ipc;
 pub mod output;
 pub mod overlay;
 pub mod paths;
+pub mod polish;
 pub mod recorder;
 pub mod sound;
 pub mod state;

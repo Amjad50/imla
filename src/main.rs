@@ -114,8 +114,15 @@ fn history(id: Option<String>, limit: u32) -> Result<()> {
             p.status,
             p.attempts
         );
-        if let Some(text) = &p.text {
+        if let Some(text) = &p.text
+            && !text.is_empty()
+        {
             println!("   {text}");
+        }
+        if let Some(raw) = &p.raw_text
+            && p.text.as_deref() != Some(raw.as_str())
+        {
+            println!("   raw: {raw}");
         }
         if let Some(error) = &p.error {
             println!("   error: {error}");

@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS parts (
     error             TEXT,
     provider          TEXT,
     model             TEXT,
+    raw_text          TEXT,
     text              TEXT,
     detected_language TEXT,
     avg_logprob       REAL,
@@ -81,6 +82,7 @@ pub struct PartRow {
     pub status: String,
     pub attempts: u32,
     pub error: Option<String>,
+    pub raw_text: Option<String>,
     pub text: Option<String>,
 }
 
@@ -99,6 +101,8 @@ pub struct Done<'a> {
     pub provider: &'a str,
     pub model: &'a str,
     pub transcript: &'a Transcript,
+    /// Final cleaned/polished text (may be empty if filtered out).
+    pub text: &'a str,
     pub attempts: u32,
     pub latency: Duration,
 }
@@ -114,6 +118,7 @@ impl Store {
         let db = Connection::open(root.join("history.db"))?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.execute_batch(SCHEMA)?;
+        ensure_column(&db, "parts", "raw_text", "TEXT")?;
         Ok(Self {
             db: Mutex::new(db),
             root: root.to_owned(),
@@ -183,9 +188,9 @@ impl Store {
     pub fn part_done(&self, id: &str, seq: u32, done: &Done) -> Result<()> {
         let t = done.transcript;
         self.db().execute(
-            "UPDATE parts SET status = 'done', error = NULL, provider = ?3, model = ?4, text = ?5,
-                 detected_language = ?6, avg_logprob = ?7, no_speech_prob = ?8,
-                 attempts = attempts + ?9, latency_ms = ?10
+            "UPDATE parts SET status = 'done', error = NULL, provider = ?3, model = ?4,
+                 raw_text = ?5, text = ?6, detected_language = ?7, avg_logprob = ?8,
+                 no_speech_prob = ?9, attempts = attempts + ?10, latency_ms = ?11
              WHERE dictation_id = ?1 AND seq = ?2",
             params![
                 id,
@@ -193,6 +198,7 @@ impl Store {
                 done.provider,
                 done.model,
                 t.text,
+                done.text,
                 t.language,
                 t.avg_logprob,
                 t.no_speech_prob,
@@ -278,7 +284,7 @@ impl Store {
         let mut stmt = db.prepare(
             "SELECT d.id, d.started_at, d.status, count(p.seq),
                     sum(p.status = 'failed'),
-                    coalesce(group_concat(p.text, ' '), '')
+                    coalesce(group_concat(nullif(p.text, ''), ' '), '')
              FROM dictations d LEFT JOIN parts p ON p.dictation_id = d.id
              GROUP BY d.id ORDER BY d.started_at DESC, d.id DESC LIMIT ?1",
         )?;
@@ -306,7 +312,7 @@ impl Store {
             anyhow::bail!("no dictation {id}");
         };
         let mut stmt = db.prepare(
-            "SELECT seq, start_ms, end_ms, language, audio, status, attempts, error, text
+            "SELECT seq, start_ms, end_ms, language, audio, status, attempts, error, raw_text, text
              FROM parts WHERE dictation_id = ?1 ORDER BY seq",
         )?;
         let rows = stmt.query_map([id], |r| {
@@ -321,7 +327,8 @@ impl Store {
                 status: r.get(5)?,
                 attempts: r.get(6)?,
                 error: r.get(7)?,
-                text: r.get(8)?,
+                raw_text: r.get(8)?,
+                text: r.get(9)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -370,6 +377,21 @@ impl Store {
     }
 }
 
+/// Adds `column` to `table` if an existing database was created before it existed.
+fn ensure_column(db: &Connection, table: &str, column: &str, sql_type: &str) -> Result<()> {
+    let mut stmt = db.prepare(&format!("PRAGMA table_info({table})"))?;
+    let has = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .any(|name| name.as_deref() == Ok(column));
+    if !has {
+        db.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {sql_type}"),
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 /// Removes `dir` if empty, then its parents up to (not including) `root`.
 fn remove_dir_and_empty_parents(dir: &Path, root: &Path) {
     let mut dir = dir.to_path_buf();
@@ -413,6 +435,7 @@ mod tests {
             provider: "groq",
             model: "turbo",
             transcript: t,
+            text: &t.text,
             attempts: 1,
             latency: Duration::from_millis(300),
         }
