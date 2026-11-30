@@ -14,3 +14,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.2.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+whisper-rs = { version = "0.16", features = ["tracing_backend"] }
+
+[dev-dependencies]
+hound = "3.5.1"

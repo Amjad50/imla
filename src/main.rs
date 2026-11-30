@@ -1,8 +1,6 @@
-mod config;
-mod paths;
-
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use imla::config;
 
 /// Fast, light voice dictation for Linux.
 #[derive(Parser)]
@@ -22,7 +20,7 @@ fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("IMLA_LOG")
-                .unwrap_or_else(|_| "info".into()),
+                .unwrap_or_else(|_| "info,whisper_rs=warn".into()),
         )
         .init();
 
