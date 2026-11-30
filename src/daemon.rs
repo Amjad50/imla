@@ -91,7 +91,7 @@ pub async fn run() -> Result<()> {
     if languages.is_empty() {
         languages.push("auto".into());
     }
-    let mut state = State::load_from(&State::path());
+    let state = State::load_from(&State::path());
     let language = state
         .language
         .clone()
@@ -113,26 +113,7 @@ pub async fn run() -> Result<()> {
         "none" => None,
         chord => Some(parse_chord(chord)?),
     };
-    let keyboard = match &chord {
-        None => None,
-        Some(_) => match Keyboard::connect(&mut state).await {
-            Ok(k) => Some(k),
-            Err(e) => {
-                tracing::warn!("cannot press keys, text will only reach the clipboard: {e:#}");
-                notify(
-                    "imla can only copy",
-                    &format!("{e:#}. Dictated text goes to the clipboard."),
-                );
-                None
-            }
-        },
-    };
-    state.save_to(&State::path()).ok();
-    let typist = spawn_typist(
-        keyboard,
-        chord.unwrap_or_default(),
-        config.output.restore_clipboard,
-    );
+    let (typist, typed) = mpsc::unbounded_channel();
 
     let shared = Arc::new(Shared {
         store: Store::open(&data)?,
@@ -147,6 +128,12 @@ pub async fn run() -> Result<()> {
         in_flight: Semaphore::new(IN_FLIGHT),
         pending: AtomicUsize::new(0),
     });
+    tokio::spawn(run_typist(
+        shared.clone(),
+        typed,
+        chord,
+        config.output.restore_clipboard,
+    ));
     let keep = Duration::from_secs(u64::from(config.history.keep_days) * 86_400);
     let max_size = config.history.max_size;
     tokio::spawn({
@@ -629,17 +616,43 @@ struct Typed {
 /// Types parts in the order they arrive. With key access each part is pasted
 /// and the selections are put back once pastes pause; without it the
 /// clipboard holds the whole dictation so far.
-fn spawn_typist(
-    keyboard: Option<Keyboard>,
-    chord: Vec<i32>,
+///
+/// Key access is asked for here, in the background, so a permission dialog
+/// left open never blocks the daemon: parts wait in the queue meanwhile.
+async fn run_typist(
+    shared: Arc<Shared>,
+    rx: mpsc::UnboundedReceiver<Typed>,
+    chord: Option<Vec<i32>>,
     restore: bool,
-) -> mpsc::UnboundedSender<Typed> {
-    let (tx, rx) = mpsc::unbounded_channel();
-    match keyboard {
-        Some(keyboard) => tokio::spawn(paste_parts(rx, keyboard, chord, restore)),
-        None => tokio::spawn(copy_parts(rx)),
+) {
+    let Some(chord) = chord else {
+        return copy_parts(rx).await;
     };
-    tx
+    let mut state = shared
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    match Keyboard::connect(&mut state).await {
+        Ok(keyboard) => {
+            {
+                let mut saved = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                saved.remote_desktop_token = state.remote_desktop_token.take();
+                if let Err(e) = saved.save_to(&State::path()) {
+                    tracing::warn!("saving state: {e:#}");
+                }
+            }
+            paste_parts(rx, keyboard, chord, restore).await
+        }
+        Err(e) => {
+            tracing::warn!("cannot press keys, text will only reach the clipboard: {e:#}");
+            notify(
+                "imla can only copy",
+                &format!("{e:#}. Dictated text goes to the clipboard."),
+            );
+            copy_parts(rx).await
+        }
+    }
 }
 
 async fn paste_parts(
