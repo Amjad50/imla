@@ -2,9 +2,13 @@
 name = "imla"
 version = "0.1.0"
 edition = "2024"
-description = "Fast, light voice dictation for Linux"
+description = "Fast, light voice dictation for Linux (Wayland)"
+readme = "README.md"
 license = "MIT"
 repository = "https://github.com/Amjad50/imla"
+keywords = ["dictation", "voice", "whisper", "wayland", "speech-to-text"]
+categories = ["command-line-utilities", "multimedia::audio"]
+exclude = [".github/*"]
 
 [dependencies]
 anyhow = "1.0.105"

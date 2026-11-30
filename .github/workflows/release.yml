@@ -11,35 +11,110 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  GGML_NATIVE: "OFF"
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            asset: imla-linux-x86_64
+            cross: false
+          - target: aarch64-unknown-linux-gnu
+            asset: imla-linux-aarch64
+            cross: true
+
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux build dependencies
+      - name: Install native build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake clang libclang-dev pkg-config libasound2-dev libxkbcommon-dev
 
+      - name: Install ARM64 cross-compilation toolchain
+        if: matrix.cross
+        run: |
+          sudo dpkg --add-architecture arm64
+          sudo sed -i -E 's/^deb (http:\/\/.*ubuntu\.com\/ubuntu)/deb [arch=amd64] \1/' /etc/apt/sources.list
+          cat <<'EOF' | sudo tee /etc/apt/sources.list.d/arm64-ports.list
+          deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports jammy main restricted universe
+          deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports jammy-updates main restricted universe
+          deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports jammy-security main restricted universe
+          EOF
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
+            libasound2-dev:arm64
+
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
 
-      - name: Build release binary
+      - name: Build x86_64 release binary
+        if: "!matrix.cross"
         run: |
-          cargo build --release
-          strip target/release/imla
-          cp target/release/imla imla-linux-x86_64
-          sha256sum imla-linux-x86_64 > SHA256SUMS
+          cargo build --release --target ${{ matrix.target }}
+          strip target/${{ matrix.target }}/release/imla
+          cp target/${{ matrix.target }}/release/imla ${{ matrix.asset }}
+          file ${{ matrix.asset }}
 
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Build arm64 release binary
+        if: matrix.cross
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+          CMAKE_SYSTEM_NAME: Linux
+          CMAKE_SYSTEM_PROCESSOR: aarch64
+          CMAKE_C_COMPILER: aarch64-linux-gnu-gcc
+          CMAKE_CXX_COMPILER: aarch64-linux-gnu-g++
+          PKG_CONFIG_ALLOW_CROSS: "1"
+          PKG_CONFIG_LIBDIR: /usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig
+          BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_gnu: "--sysroot=/usr/aarch64-linux-gnu -I/usr/aarch64-linux-gnu/include"
+        run: |
+          cargo build --release --target ${{ matrix.target }}
+          aarch64-linux-gnu-strip target/${{ matrix.target }}/release/imla
+          cp target/${{ matrix.target }}/release/imla ${{ matrix.asset }}
+          file ${{ matrix.asset }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate checksums
+        working-directory: artifacts
+        run: |
+          chmod +x imla-linux-*
+          sha256sum imla-linux-x86_64 imla-linux-aarch64 > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create draft GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          draft: true
           generate_release_notes: true
           files: |
-            imla-linux-x86_64
-            SHA256SUMS
+            artifacts/imla-linux-x86_64
+            artifacts/imla-linux-aarch64
+            artifacts/SHA256SUMS
