@@ -2,8 +2,10 @@
 
 pub mod audio;
 pub mod config;
+pub mod output;
 pub mod paths;
 pub mod recorder;
+pub mod state;
 pub mod store;
 pub mod stt;
 pub mod vad;

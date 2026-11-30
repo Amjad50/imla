@@ -10,3 +10,13 @@ fn under(base: Option<PathBuf>, fallback: &str) -> PathBuf {
 pub fn config_dir() -> PathBuf {
     under(dirs::config_dir(), ".config")
 }
+
+/// Written by the daemon: current language, portal tokens.
+pub fn state_dir() -> PathBuf {
+    under(dirs::state_dir(), ".local/state")
+}
+
+/// History database and recordings.
+pub fn data_dir() -> PathBuf {
+    under(dirs::data_dir(), ".local/share")
+}

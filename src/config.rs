@@ -143,12 +143,16 @@ impl Secret {
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Output {
+    /// Keys that paste. Shift+Insert pastes the clipboard in GUI apps and the
+    /// primary selection in terminals; imla fills both.
+    pub paste: String,
     pub restore_clipboard: bool,
 }
 
 impl Default for Output {
     fn default() -> Self {
         Self {
+            paste: "shift+insert".into(),
             restore_clipboard: true,
         }
     }
