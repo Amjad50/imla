@@ -60,6 +60,10 @@ struct Shared {
     pending: AtomicUsize,
     /// Whether the microphone is actively recording.
     recording: AtomicBool,
+    /// Active dictation id while recording (for instant status snapshots).
+    dictation_id: std::sync::Mutex<Option<String>>,
+    /// Broadcasts daemon status snapshots to `imla status --follow` clients.
+    status_tx: watch::Sender<Status>,
     /// Floating Flow-style pill overlay, if layer-shell is available.
     overlay: Option<OverlayHandle>,
     /// System tray icon (StatusNotifierItem), if available.
@@ -188,6 +192,12 @@ pub async fn run() -> Result<()> {
         }
     };
 
+    let initial_status = Status {
+        recording: false,
+        dictation: None,
+        language: language.clone(),
+        pending: 0,
+    };
     let shared = Arc::new(Shared {
         store: Store::open(&data)?,
         providers,
@@ -204,6 +214,8 @@ pub async fn run() -> Result<()> {
         in_flight: Semaphore::new(IN_FLIGHT),
         pending: AtomicUsize::new(0),
         recording: AtomicBool::new(false),
+        dictation_id: std::sync::Mutex::new(None),
+        status_tx: watch::channel(initial_status).0,
         overlay,
         tray,
         sounds: config.ui.sounds,
@@ -279,22 +291,69 @@ async fn serve(stream: UnixStream, shared: Arc<Shared>, current: Arc<Current>) {
     if BufReader::new(read).read_line(&mut line).await.is_err() {
         return;
     }
-    let reply = match serde_json::from_str::<Request>(&line) {
-        Ok(request) => match handle(request, &shared, &current).await {
-            Ok(()) => Reply::Ok {
-                status: status(&shared, &current).await,
-            },
-            Err(e) => Reply::Error {
-                message: format!("{e:#}"),
-            },
+    let request = match serde_json::from_str::<Request>(&line) {
+        Ok(Request::Follow) => return serve_follow(write, &shared).await,
+        Ok(request) => request,
+        Err(e) => {
+            let reply = Reply::Error {
+                message: format!("bad request: {e}"),
+            };
+            let mut out = serde_json::to_string(&reply).unwrap_or_default();
+            out.push('\n');
+            let _ = write.write_all(out.as_bytes()).await;
+            return;
+        }
+    };
+    let reply = match handle(request, &shared, &current).await {
+        Ok(()) => Reply::Ok {
+            status: status(&shared, &current).await,
         },
         Err(e) => Reply::Error {
-            message: format!("bad request: {e}"),
+            message: format!("{e:#}"),
         },
     };
     let mut reply = serde_json::to_string(&reply).unwrap_or_default();
     reply.push('\n');
     let _ = write.write_all(reply.as_bytes()).await;
+}
+
+async fn serve_follow(mut write: tokio::net::unix::OwnedWriteHalf, shared: &Shared) {
+    let mut rx = shared.status_tx.subscribe();
+    loop {
+        let current = rx.borrow_and_update().clone();
+        let mut line = match serde_json::to_string(&current) {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        line.push('\n');
+        if write.write_all(line.as_bytes()).await.is_err() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+fn publish_status(shared: &Shared) {
+    let snap = Status {
+        recording: shared.recording.load(Ordering::Relaxed),
+        dictation: shared
+            .dictation_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone(),
+        language: shared.language.borrow().clone(),
+        pending: shared.pending.load(Ordering::Relaxed),
+    };
+    shared.status_tx.send_if_modified(|cur| {
+        if *cur == snap {
+            false
+        } else {
+            *cur = snap;
+            true
+        }
+    });
 }
 
 async fn status(shared: &Shared, current: &Current) -> Status {
@@ -333,7 +392,7 @@ async fn handle(request: Request, shared: &Arc<Shared>, current: &Current) -> Re
             )
         }
         Request::SetLanguage { language } => set_language(shared, language, true),
-        Request::Status => Ok(()),
+        Request::Status | Request::Follow => Ok(()),
         Request::Retry { id } => {
             shared.store.parts(&id)?;
             let shared = shared.clone();
@@ -431,6 +490,7 @@ fn spawn_tray_actions(
 }
 
 fn sync_pill(shared: &Shared) {
+    publish_status(shared);
     let state = if shared.recording.load(Ordering::Relaxed) {
         PillState::Listening
     } else if shared.pending.load(Ordering::Relaxed) > 0 {
@@ -451,6 +511,7 @@ fn sync_pill(shared: &Shared) {
 fn set_language(shared: &Shared, language: String, flash: bool) -> Result<()> {
     tracing::info!("language: {language}");
     shared.language.send_replace(language.clone());
+    publish_status(shared);
     if let Some(overlay) = &shared.overlay {
         overlay.set_language(language.clone(), flash);
     }
@@ -504,6 +565,10 @@ async fn start(shared: &Arc<Shared>, current: &Current) -> Result<()> {
         recorder,
         cancelled: cancelled.clone(),
     });
+    *shared
+        .dictation_id
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(dictation.id.clone());
     shared.recording.store(true, Ordering::Relaxed);
     sync_pill(shared);
     if shared.sounds {
@@ -523,6 +588,10 @@ async fn stop(shared: &Shared, current: &Current, cancel: bool) -> Result<()> {
         if cancel { "cancelled" } else { "stopped" }
     );
     active.cancelled.store(cancel, Ordering::Relaxed);
+    *shared
+        .dictation_id
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
     shared.recording.store(false, Ordering::Relaxed);
     if shared.sounds {
         sound::play(if cancel { Cue::Cancel } else { Cue::Stop });

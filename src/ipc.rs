@@ -21,6 +21,8 @@ pub enum Request {
         language: String,
     },
     Status,
+    /// Stream one JSON `Status` line whenever daemon state changes.
+    Follow,
     /// Transcribe a dictation's failed parts again and put its text on the clipboard.
     Retry {
         id: String,
@@ -59,6 +61,31 @@ pub async fn send(request: &Request) -> Result<Status> {
     match serde_json::from_str(&reply).context("unreadable reply from the daemon")? {
         Reply::Ok { status } => Ok(status),
         Reply::Error { message } => bail!(message),
+    }
+}
+
+/// Streams JSON status updates from the daemon, invoking `on_status` for each
+/// update until the daemon closes the socket.
+pub async fn follow(mut on_status: impl FnMut(Status)) -> Result<()> {
+    let socket = crate::paths::socket();
+    let stream = UnixStream::connect(&socket)
+        .await
+        .with_context(|| format!("imla is not running (no daemon at {})", socket.display()))?;
+    let (read, mut write) = stream.into_split();
+    let mut line = serde_json::to_string(&Request::Follow)?;
+    line.push('\n');
+    write.write_all(line.as_bytes()).await?;
+
+    let mut reader = BufReader::new(read);
+    let mut buf = String::new();
+    loop {
+        buf.clear();
+        if reader.read_line(&mut buf).await? == 0 {
+            return Ok(());
+        }
+        let status: Status =
+            serde_json::from_str(&buf).context("unreadable status update from the daemon")?;
+        on_status(status);
     }
 }
 
