@@ -1,8 +1,12 @@
 //! imla: fast, light voice dictation for Linux.
 
+/// The desktop's name for imla (portals, notifications, the desktop file).
+pub const APP_ID: &str = "io.github.amjad50.imla";
+
 pub mod audio;
 pub mod config;
 pub mod daemon;
+pub mod hotkeys;
 pub mod ipc;
 pub mod output;
 pub mod paths;

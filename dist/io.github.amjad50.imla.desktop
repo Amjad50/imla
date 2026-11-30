@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=imla
+GenericName=Voice dictation
+Comment=Speak, pause, and your words are typed where the cursor is
+Exec=imla daemon
+Icon=audio-input-microphone
+Terminal=false
+NoDisplay=true
+Categories=Utility;Accessibility;

@@ -1,0 +1,13 @@
+[Unit]
+Description=imla voice dictation
+Documentation=https://github.com/Amjad50/imla
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/imla daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

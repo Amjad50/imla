@@ -13,6 +13,7 @@ clap = { version = "4.6.10", features = ["derive"] }
 cpal = "0.18.2"
 dirs = "7.0.0"
 flacenc = { version = "0.5.1", default-features = false }
+futures-util = { version = "0.3.34", default-features = false }
 jiff = "1.0.3"
 libc = "0.2.191"
 notify-rust = { version = "4.19.0", default-features = false, features = ["z"] }

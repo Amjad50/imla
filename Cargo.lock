@@ -1061,6 +1061,7 @@ dependencies = [
  "cpal",
  "dirs",
  "flacenc",
+ "futures-util",
  "hound",
  "jiff",
  "libc",

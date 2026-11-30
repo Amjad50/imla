@@ -16,6 +16,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, Semaphore, mpsc, watch};
 
 use crate::config::Config;
+use crate::hotkeys::Action;
 use crate::ipc::{Reply, Request, Status};
 use crate::output::{Keyboard, Saved, parse_chord, set_selections};
 use crate::recorder::Recorder;
@@ -97,6 +98,16 @@ pub async fn run() -> Result<()> {
         .filter(|l| languages.contains(l))
         .unwrap_or_else(|| languages[0].clone());
 
+    // Portals key permissions and shortcuts by app id; say who we are first.
+    match crate::APP_ID.try_into() {
+        Ok(id) => {
+            if let Err(e) = ashpd::register_host_app(id).await {
+                tracing::warn!("registering with the portals as {}: {e}", crate::APP_ID);
+            }
+        }
+        Err(e) => tracing::warn!("bad app id: {e}"),
+    }
+
     // `paste = "none"`: text only goes to the clipboard, no keys are pressed.
     let chord = match config.output.paste.as_str() {
         "none" => None,
@@ -155,6 +166,7 @@ pub async fn run() -> Result<()> {
 
     tracing::info!("listening on {}", socket.display());
     let current: Arc<Current> = Arc::default();
+    spawn_hotkeys(config.hotkeys.clone(), shared.clone(), current.clone());
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     loop {
         tokio::select! {
@@ -263,6 +275,35 @@ async fn handle(request: Request, shared: &Arc<Shared>, current: &Current) -> Re
             Ok(())
         }
     }
+}
+
+/// Turns hotkey presses into requests: a tap toggles, and releasing a key
+/// held for push-to-talk stops the dictation that press started.
+fn spawn_hotkeys(keys: crate::config::Hotkeys, shared: Arc<Shared>, current: Arc<Current>) {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        if let Err(e) = crate::hotkeys::run(&keys, tx).await {
+            tracing::warn!("hotkeys: {e:#}");
+        }
+    });
+    tokio::spawn(async move {
+        let mut press_started = false;
+        while let Some(action) = rx.recv().await {
+            let request = match action {
+                Action::DictateDown => {
+                    press_started = current.lock().await.is_none();
+                    Request::Toggle
+                }
+                Action::DictateHeldUp if press_started => Request::Stop,
+                Action::DictateHeldUp => continue,
+                Action::NextLanguage => Request::NextLanguage,
+                Action::Cancel => Request::Cancel,
+            };
+            if let Err(e) = handle(request, &shared, &current).await {
+                tracing::warn!("{e:#}");
+            }
+        }
+    });
 }
 
 fn set_language(shared: &Shared, language: String) -> Result<()> {

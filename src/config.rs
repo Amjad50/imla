@@ -20,7 +20,7 @@ pub struct Config {
     pub history: History,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Hotkeys {
     pub dictate: String,
