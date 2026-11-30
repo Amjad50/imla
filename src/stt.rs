@@ -89,11 +89,12 @@ impl OpenAi {
     }
 
     /// Transcribes one FLAC part. `language` is an ISO-639-1 code; `None` lets
-    /// the provider detect it.
+    /// the provider detect it. `prompt` is an optional Whisper steering prompt.
     pub async fn transcribe(
         &self,
         flac: Vec<u8>,
         language: Option<&str>,
+        prompt: Option<&str>,
     ) -> Result<Transcript, Error> {
         let file = reqwest::multipart::Part::bytes(flac)
             .file_name("part.flac")
@@ -106,6 +107,9 @@ impl OpenAi {
             .text("temperature", "0");
         if let Some(language) = language {
             form = form.text("language", language.to_owned());
+        }
+        if let Some(prompt) = prompt.map(str::trim).filter(|p| !p.is_empty()) {
+            form = form.text("prompt", prompt.to_owned());
         }
         let mut request = self.http.post(&self.url).multipart(form);
         if let Some(key) = &self.key {
@@ -234,7 +238,7 @@ mod tests {
             "segments":[{"avg_logprob":-0.2,"no_speech_prob":0.1},{"avg_logprob":-0.4,"no_speech_prob":0.3}]}"#;
         let (url, server) = serve_once("200 OK", "", body).await;
         let t = provider(&url)
-            .transcribe(b"fLaCdata".to_vec(), Some("ar"))
+            .transcribe(b"fLaCdata".to_vec(), Some("ar"), Some("إملاء واضح."))
             .await
             .unwrap();
         assert_eq!(t.text, "مرحبا");
@@ -247,6 +251,7 @@ mod tests {
         for field in [
             "\"model\"\r\n\r\nwhisper-test",
             "\"language\"\r\n\r\nar",
+            "\"prompt\"\r\n\r\nإملاء واضح.",
             "\"response_format\"\r\n\r\nverbose_json",
             "fLaCdata",
         ] {
@@ -255,23 +260,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auto_sends_no_language() {
+    async fn auto_sends_no_language_or_prompt() {
         let (url, server) = serve_once("200 OK", "", r#"{"text":"hi"}"#).await;
-        provider(&url).transcribe(vec![], None).await.unwrap();
-        assert!(!server.await.unwrap().contains("name=\"language\""));
+        provider(&url).transcribe(vec![], None, None).await.unwrap();
+        let req = server.await.unwrap();
+        assert!(!req.contains("name=\"language\""));
+        assert!(!req.contains("name=\"prompt\""));
     }
 
     #[tokio::test]
     async fn rate_limits_are_retried_after_the_given_delay() {
         let (url, _) = serve_once("429 Too Many Requests", "retry-after: 2\r\n", "{}").await;
-        let e = provider(&url).transcribe(vec![], None).await.unwrap_err();
+        let e = provider(&url)
+            .transcribe(vec![], None, None)
+            .await
+            .unwrap_err();
         assert_eq!(e.retry, Retry::Later(Some(Duration::from_secs(2))));
     }
 
     #[tokio::test]
     async fn bad_keys_are_not_retried() {
         let (url, _) = serve_once("401 Unauthorized", "", r#"{"error":"invalid key"}"#).await;
-        let e = provider(&url).transcribe(vec![], None).await.unwrap_err();
+        let e = provider(&url)
+            .transcribe(vec![], None, None)
+            .await
+            .unwrap_err();
         assert_eq!(e.retry, Retry::Never);
         assert!(e.message.contains("invalid key"));
     }
@@ -279,7 +292,7 @@ mod tests {
     #[tokio::test]
     async fn unreachable_servers_are_retried() {
         let e = provider("http://127.0.0.1:1")
-            .transcribe(vec![], None)
+            .transcribe(vec![], None, None)
             .await
             .unwrap_err();
         assert_eq!(e.retry, Retry::Later(None));

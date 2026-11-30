@@ -46,7 +46,7 @@ async fn the_fixture_transcribes_part_by_part() {
     let mut texts = Vec::new();
     for part in &parts {
         let flac = imla::audio::flac(&part.samples).unwrap();
-        let t = groq.transcribe(flac, Some("en")).await.unwrap();
+        let t = groq.transcribe(flac, Some("en"), None).await.unwrap();
         eprintln!("{:?} -> {t:?}", part.start);
         texts.push(t.text.to_lowercase());
     }
