@@ -1,0 +1,9 @@
+[package]
+name = "imla"
+version = "0.1.0"
+edition = "2024"
+description = "Fast, light voice dictation for Linux"
+license = "MIT"
+repository = "https://github.com/Amjad50/imla"
+
+[dependencies]
