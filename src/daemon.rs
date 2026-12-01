@@ -60,8 +60,8 @@ struct Shared {
     pending: AtomicUsize,
     /// Whether the microphone is actively recording.
     recording: AtomicBool,
-    /// Whether pauses cut and paste live while dictating (`false` waits until Stop).
-    live_cut: Arc<AtomicBool>,
+    /// Whether parts are pasted live at pauses (`false` pastes once on Stop).
+    live_paste: AtomicBool,
     /// Active dictation id while recording (for instant status snapshots).
     dictation_id: std::sync::Mutex<Option<String>>,
     /// Broadcasts daemon status snapshots to `imla status --follow` clients.
@@ -119,7 +119,7 @@ pub async fn run() -> Result<()> {
         .clone()
         .filter(|l| languages.contains(l))
         .unwrap_or_else(|| languages[0].clone());
-    let live_cut = state.live_cut.unwrap_or(config.segmentation.live_cut);
+    let live_paste = state.live_paste.unwrap_or(config.output.live_paste);
 
     // Portals key permissions and shortcuts by app id; say who we are first.
     match crate::APP_ID.try_into() {
@@ -159,7 +159,7 @@ pub async fn run() -> Result<()> {
         match TrayHandle::spawn(
             languages.clone(),
             language.clone(),
-            live_cut,
+            live_paste,
             config.hotkeys.dictate.clone(),
             config.hotkeys.next_language.clone(),
             data.clone(),
@@ -200,7 +200,7 @@ pub async fn run() -> Result<()> {
         recording: false,
         dictation: None,
         language: language.clone(),
-        live_cut,
+        live_paste,
         pending: 0,
     };
     let shared = Arc::new(Shared {
@@ -219,7 +219,7 @@ pub async fn run() -> Result<()> {
         in_flight: Semaphore::new(IN_FLIGHT),
         pending: AtomicUsize::new(0),
         recording: AtomicBool::new(false),
-        live_cut: Arc::new(AtomicBool::new(live_cut)),
+        live_paste: AtomicBool::new(live_paste),
         dictation_id: std::sync::Mutex::new(None),
         status_tx: watch::channel(initial_status).0,
         overlay,
@@ -350,7 +350,7 @@ fn publish_status(shared: &Shared) {
             .unwrap_or_else(|e| e.into_inner())
             .clone(),
         language: shared.language.borrow().clone(),
-        live_cut: shared.live_cut.load(Ordering::Relaxed),
+        live_paste: shared.live_paste.load(Ordering::Relaxed),
         pending: shared.pending.load(Ordering::Relaxed),
     };
     shared.status_tx.send_if_modified(|cur| {
@@ -369,7 +369,7 @@ async fn status(shared: &Shared, current: &Current) -> Status {
         recording: current.is_some(),
         dictation: current.as_ref().map(|a| a.dictation.clone()),
         language: shared.language.borrow().clone(),
-        live_cut: shared.live_cut.load(Ordering::Relaxed),
+        live_paste: shared.live_paste.load(Ordering::Relaxed),
         pending: shared.pending.load(Ordering::Relaxed),
     }
 }
@@ -400,10 +400,10 @@ async fn handle(request: Request, shared: &Arc<Shared>, current: &Current) -> Re
             )
         }
         Request::SetLanguage { language } => set_language(shared, language, true),
-        Request::SetLiveCut { enabled } => set_live_cut(shared, enabled),
-        Request::ToggleLiveCut => {
-            let next = !shared.live_cut.load(Ordering::Relaxed);
-            set_live_cut(shared, next)
+        Request::SetLivePaste { enabled } => set_live_paste(shared, enabled),
+        Request::ToggleLivePaste => {
+            let next = !shared.live_paste.load(Ordering::Relaxed);
+            set_live_paste(shared, next)
         }
         Request::Status | Request::Follow => Ok(()),
         Request::Retry { id } => {
@@ -485,7 +485,7 @@ fn spawn_tray_actions(
                 TrayAction::Cancel => stop(&shared, &current, true).await,
                 TrayAction::NextLanguage => handle(Request::NextLanguage, &shared, &current).await,
                 TrayAction::SelectLanguage(language) => set_language(&shared, language, true),
-                TrayAction::SetLiveCut(enabled) => set_live_cut(&shared, enabled),
+                TrayAction::SetLivePaste(enabled) => set_live_paste(&shared, enabled),
                 TrayAction::CopyText(text) => {
                     tokio::task::spawn_blocking(move || crate::output::copy_to_clipboard(&text))
                         .await
@@ -540,17 +540,17 @@ fn set_language(shared: &Shared, language: String, flash: bool) -> Result<()> {
     state.save_to(&State::path())
 }
 
-fn set_live_cut(shared: &Shared, enabled: bool) -> Result<()> {
-    tracing::info!("live_cut: {enabled}");
-    shared.live_cut.store(enabled, Ordering::Relaxed);
+fn set_live_paste(shared: &Shared, enabled: bool) -> Result<()> {
+    tracing::info!("live_paste: {enabled}");
+    shared.live_paste.store(enabled, Ordering::Relaxed);
     publish_status(shared);
     if let Some(tray) = shared.tray.clone() {
         tokio::spawn(async move {
-            tray.set_live_cut(enabled).await;
+            tray.set_live_paste(enabled).await;
         });
     }
     let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-    state.live_cut = Some(enabled);
+    state.live_paste = Some(enabled);
     state.save_to(&State::path())
 }
 
@@ -569,14 +569,13 @@ async fn start(shared: &Arc<Shared>, current: &Current) -> Result<()> {
     let dictation = shared.store.begin()?;
     let (parts_tx, parts_rx) = mpsc::unbounded_channel();
     let level_out = shared.overlay.as_ref().map(OverlayHandle::level_slot);
-    let live_cut = shared.live_cut.clone();
     let started = tokio::task::spawn_blocking({
         let (params, model, live) = (
             shared.params,
             shared.vad_model.clone(),
             dictation.live_audio(),
         );
-        move || Recorder::start(params, &model, live, parts_tx, level_out, live_cut)
+        move || Recorder::start(params, &model, live, parts_tx, level_out)
     })
     .await?;
     let recorder = match started {
@@ -670,10 +669,21 @@ async fn pipeline(
                     && !cancelled.load(Ordering::Relaxed)
                 {
                     prev_text = text.clone();
-                    if shared.live_cut.load(Ordering::Relaxed) {
-                        let text = if first { text } else { format!(" {text}") };
+                    if shared.live_paste.load(Ordering::Relaxed) {
+                        let out = if deferred.is_empty() {
+                            text
+                        } else {
+                            let mut combined = std::mem::take(&mut deferred);
+                            combined.push(' ');
+                            combined.push_str(&text);
+                            combined
+                        };
+                        let out = if first { out } else { format!(" {out}") };
                         let dictation = id.clone();
-                        let _ = shared.typist.send(Typed { dictation, text });
+                        let _ = shared.typist.send(Typed {
+                            dictation,
+                            text: out,
+                        });
                         first = false;
                     } else {
                         if !deferred.is_empty() {

@@ -77,10 +77,6 @@ impl Languages {
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Segmentation {
-    /// Cut and paste after each pause while talking. When `false`, audio is
-    /// kept until you stop dictating, then transcribed and pasted all at once
-    /// (splitting only if needed or if the provider rejects the size).
-    pub live_cut: bool,
     /// Silence that ends a part.
     #[serde(deserialize_with = "duration")]
     pub pause: Duration,
@@ -92,7 +88,6 @@ pub struct Segmentation {
 impl Default for Segmentation {
     fn default() -> Self {
         Self {
-            live_cut: true,
             pause: Duration::from_secs(1),
             max_part: Duration::from_secs(180),
         }
@@ -223,6 +218,10 @@ pub struct Output {
     /// primary selection in terminals; imla fills both. `none` only copies.
     pub paste: String,
     pub restore_clipboard: bool,
+    /// Paste each part immediately at pauses while speaking. When `false`
+    /// (default), parts are still cut and transcribed in the background while
+    /// you talk, then pasted all at once when you press Stop.
+    pub live_paste: bool,
 }
 
 impl Default for Output {
@@ -230,6 +229,7 @@ impl Default for Output {
         Self {
             paste: "shift+insert".into(),
             restore_clipboard: true,
+            live_paste: false,
         }
     }
 }

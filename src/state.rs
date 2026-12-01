@@ -11,8 +11,9 @@ use serde::{Deserialize, Serialize};
 pub struct State {
     /// The language selected last; one of `languages.list`.
     pub language: Option<String>,
-    /// Whether pause-based live cutting is enabled (overrides config default).
-    pub live_cut: Option<bool>,
+    /// Whether parts are pasted live at pauses (overrides config default).
+    #[serde(alias = "live_cut")]
+    pub live_paste: Option<bool>,
 }
 
 impl State {
@@ -50,7 +51,7 @@ mod tests {
         assert_eq!(State::load_from(&path), State::default());
         let s = State {
             language: Some("ar".into()),
-            live_cut: Some(false),
+            live_paste: Some(true),
         };
         s.save_to(&path).unwrap();
         assert_eq!(State::load_from(&path), s);

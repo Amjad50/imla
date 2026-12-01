@@ -8,7 +8,7 @@
 
 **imla** is a lightweight voice dictation tool for Linux (Wayland) written in Rust.
 
-Press a shortcut, speak, and the transcribed text is pasted where your cursor is using Groq (or any OpenAI-compatible Whisper API). It splits speech at pauses so text appears while you talk, lets you switch dictation languages mid-sentence, and keeps local recordings in history so failed requests can be retried.
+Press a shortcut, speak, and the transcribed text is pasted where your cursor is using Groq (or any OpenAI-compatible Whisper API). It splits and transcribes speech in the background at pauses so pasting on stop is nearly instant (with an optional live-paste toggle in the tray or CLI), lets you switch dictation languages mid-sentence, and keeps local recordings in history so failed requests can be retried.
 
 ## Installation
 

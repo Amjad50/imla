@@ -25,7 +25,7 @@ enum Command {
     Cancel,
     /// Show the language, or change it: `next`, or a code such as `ar`.
     Lang { language: Option<String> },
-    /// Show or change live pause-cutting: `on`, `off`, or `toggle` (`off` waits until Stop).
+    /// Show or change live pasting at pauses: `on`, `off`, or `toggle` (`off` = paste on Stop).
     Live { mode: Option<String> },
     /// Show what the daemon is doing (pass --follow for streaming JSON, e.g. Waybar/Quickshell).
     Status {
@@ -120,9 +120,9 @@ async fn main() -> Result<()> {
         } => Request::SetLanguage { language },
         Command::Live { mode: None } => Request::Status,
         Command::Live { mode: Some(m) } => match m.to_ascii_lowercase().as_str() {
-            "on" | "true" | "1" | "enable" => Request::SetLiveCut { enabled: true },
-            "off" | "false" | "0" | "disable" => Request::SetLiveCut { enabled: false },
-            "toggle" => Request::ToggleLiveCut,
+            "on" | "true" | "1" | "enable" => Request::SetLivePaste { enabled: true },
+            "off" | "false" | "0" | "disable" => Request::SetLivePaste { enabled: false },
+            "toggle" => Request::ToggleLivePaste,
             other => anyhow::bail!("expected on, off, or toggle (got {other:?})"),
         },
         Command::Retry { id } => Request::Retry { id },
@@ -136,7 +136,7 @@ fn print_status(s: &Status) {
         Some(id) => format!("recording {id}"),
         None => "idle".into(),
     };
-    let mode = if s.live_cut { "live" } else { "on-stop" };
+    let mode = if s.live_paste { "live" } else { "on-stop" };
     let pending = match s.pending {
         0 => String::new(),
         n => format!(", {n} part(s) pending"),
