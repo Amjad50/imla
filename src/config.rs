@@ -214,9 +214,14 @@ impl Default for Polish {
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Output {
-    /// Keys that paste. Shift+Insert pastes the clipboard in GUI apps and the
-    /// primary selection in terminals; imla fills both. `none` only copies.
+    /// Keys that paste in GUI apps. `none` only copies to the clipboard.
     pub paste: String,
+    /// Keys that paste when a terminal emulator is focused (`ctrl+shift+v` by
+    /// default). Set to `none` to always use `paste`.
+    pub terminal_paste: String,
+    /// Restore whatever was on the clipboard before dictating. When `false`
+    /// (default), the finished dictation stays on the clipboard so you can
+    /// paste it manually if an app missed the paste keys.
     pub restore_clipboard: bool,
     /// Paste each part immediately at pauses while speaking. When `false`
     /// (default), parts are still cut and transcribed in the background while
@@ -228,7 +233,8 @@ impl Default for Output {
     fn default() -> Self {
         Self {
             paste: "shift+insert".into(),
-            restore_clipboard: true,
+            terminal_paste: "ctrl+shift+v".into(),
+            restore_clipboard: false,
             live_paste: false,
         }
     }

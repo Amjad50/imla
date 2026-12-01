@@ -18,7 +18,7 @@ fn read(clipboard: ClipboardType) -> String {
 fn selections_are_filled_then_put_back_exactly() {
     let before = Saved::read();
     let text = "imla clipboard test, مرحبا بالعالم";
-    set_selections(text).unwrap();
+    set_selections(text, true).unwrap();
     assert_eq!(read(ClipboardType::Regular), text);
     assert_eq!(read(ClipboardType::Primary), text);
 

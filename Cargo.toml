@@ -37,6 +37,7 @@ wayland-client = "0.31.15"
 wayland-protocols-misc = { version = "0.3.12", features = ["client"] }
 whisper-rs = { version = "0.16", features = ["tracing_backend"] }
 wl-clipboard-rs = "0.9.5"
+zbus = { version = "6.5.0", default-features = false, features = ["tokio"] }
 
 [dev-dependencies]
 hound = "3.5.1"

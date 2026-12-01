@@ -463,7 +463,8 @@ fn render_config(
          \n\
          [output]\n\
          paste = \"shift+insert\"     # or \"ctrl+v\", or \"none\" to only copy\n\
-         restore_clipboard = true\n\
+         terminal_paste = \"ctrl+shift+v\"\n\
+         restore_clipboard = false\n\
          \n\
          [ui]\n\
          show_pill = true\n\

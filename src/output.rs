@@ -18,9 +18,14 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::sync::oneshot;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_keyboard, wl_registry, wl_seat};
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle};
@@ -427,11 +432,17 @@ fn read_by(pipe: impl AsRawFd + Read, deadline: Duration) -> Option<Vec<u8>> {
 }
 
 /// Puts `text` on the clipboard and the primary selection.
-pub fn set_selections(text: &str) -> Result<()> {
+///
+/// When `sensitive` is `true` (used when the clipboard will be restored right
+/// after pasting), attaches the password-manager hint so clipboard managers do
+/// not log transient pieces. When `false`, copies normally so the finished
+/// dictation stays available on the clipboard and in clipboard history.
+pub fn set_selections(text: &str, sensitive: bool) -> Result<()> {
     let mut options = copy::Options::new();
-    // Marked sensitive so clipboard managers (Klipper, cliphist) do not keep
-    // every dictated part; imla has its own history.
-    options.clipboard(copy::ClipboardType::Both).sensitive(true);
+    options.clipboard(copy::ClipboardType::Both);
+    if sensitive {
+        options.sensitive(true);
+    }
     options
         .copy(
             copy::Source::Bytes(text.as_bytes().into()),
@@ -538,6 +549,339 @@ impl Saved {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Focused-window detection (used to pick Ctrl+Shift+V in terminal emulators)
+// ---------------------------------------------------------------------------
+
+/// Returns `true` when `app_id` (Wayland `app_id` or X11/KWin `resourceClass`)
+/// belongs to a terminal emulator where `Ctrl+Shift+V` is more reliable than
+/// `Shift+Insert` (e.g. under Kitty keyboard protocol or without primary paste).
+pub fn is_terminal_app(app_id: &str) -> bool {
+    let lower = app_id.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let last = lower.rsplit('.').next().unwrap_or(&lower);
+    matches!(
+        lower.as_str(),
+        "org.kde.konsole"
+            | "org.kde.yakuake"
+            | "com.mitchellh.ghostty"
+            | "org.wezfurlong.wezterm"
+            | "org.gnome.ptyxis"
+            | "org.gnome.terminal"
+            | "org.gnome.console"
+            | "com.raggesilver.blackbox"
+            | "dev.warp.warp"
+    ) || matches!(
+        last,
+        "konsole"
+            | "yakuake"
+            | "kitty"
+            | "alacritty"
+            | "ghostty"
+            | "wezterm"
+            | "wezterm-gui"
+            | "foot"
+            | "footclient"
+            | "ptyxis"
+            | "gnome-terminal"
+            | "gnome-terminal-server"
+            | "kgx"
+            | "tilix"
+            | "terminator"
+            | "xfce4-terminal"
+            | "mate-terminal"
+            | "lxterminal"
+            | "qterminal"
+            | "rio"
+            | "contour"
+            | "warp"
+            | "tabby"
+            | "hyper"
+            | "sakura"
+            | "terminology"
+            | "blackbox"
+            | "waveterm"
+            | "xterm"
+            | "uxterm"
+            | "urxvt"
+            | "rxvt"
+            | "st"
+            | "st-256color"
+    )
+}
+
+/// Detects the currently focused Wayland window's `app_id` / `resourceClass`.
+/// Fails open (`None`) on unsupported compositors so pasting never blocks.
+#[derive(Default)]
+pub struct FocusDetector {
+    kwin: Option<KwinFocus>,
+    kwin_tried: bool,
+}
+
+impl FocusDetector {
+    pub async fn is_terminal(&mut self) -> bool {
+        let app = self.focused_app_id().await;
+        let is_term = app.as_deref().is_some_and(is_terminal_app);
+        tracing::debug!("focused app: {app:?} (terminal={is_term})");
+        is_term
+    }
+
+    async fn focused_app_id(&mut self) -> Option<String> {
+        if let Ok(sig) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE")
+            && !sig.is_empty()
+        {
+            return hyprland_active_class(&sig).await;
+        }
+        if let Ok(sock) = std::env::var("NIRI_SOCKET")
+            && !sock.is_empty()
+        {
+            return niri_focused_app_id(&sock).await;
+        }
+        if let Ok(sock) = std::env::var("SWAYSOCK")
+            && !sock.is_empty()
+        {
+            return sway_focused_app_id(&sock).await;
+        }
+        if is_kde_session() {
+            if !self.kwin_tried {
+                self.kwin_tried = true;
+                match KwinFocus::connect().await {
+                    Ok(kwin) => self.kwin = Some(kwin),
+                    Err(e) => tracing::debug!("kwin focus detector unavailable: {e:#}"),
+                }
+            }
+            if let Some(kwin) = &self.kwin {
+                return kwin.active_class().await;
+            }
+        }
+        None
+    }
+}
+
+fn is_kde_session() -> bool {
+    std::env::var_os("KDE_FULL_SESSION").is_some()
+        || std::env::var("XDG_CURRENT_DESKTOP")
+            .is_ok_and(|d| d.to_ascii_lowercase().contains("kde"))
+}
+
+async fn hyprland_active_class(sig: &str) -> Option<String> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(|d| PathBuf::from(d).join("hypr").join(sig).join(".socket.sock"));
+    let path = match runtime {
+        Some(p) if p.exists() => p,
+        _ => PathBuf::from("/tmp/hypr").join(sig).join(".socket.sock"),
+    };
+    let mut stream = tokio::time::timeout(Duration::from_millis(100), UnixStream::connect(&path))
+        .await
+        .ok()?
+        .ok()?;
+    stream.write_all(b"j/activewindow").await.ok()?;
+    let mut buf = Vec::new();
+    tokio::time::timeout(Duration::from_millis(100), stream.read_to_end(&mut buf))
+        .await
+        .ok()?
+        .ok()?;
+    let val: serde_json::Value = serde_json::from_slice(&buf).ok()?;
+    val.get("class")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+async fn niri_focused_app_id(sock: &str) -> Option<String> {
+    let mut stream = tokio::time::timeout(Duration::from_millis(100), UnixStream::connect(sock))
+        .await
+        .ok()?
+        .ok()?;
+    stream.write_all(b"\"FocusedWindow\"\n").await.ok()?;
+    let mut line = String::new();
+    let mut reader = BufReader::new(stream);
+    tokio::time::timeout(Duration::from_millis(100), reader.read_line(&mut line))
+        .await
+        .ok()?
+        .ok()?;
+    let val: serde_json::Value = serde_json::from_str(&line).ok()?;
+    val.pointer("/Ok/FocusedWindow/app_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+async fn sway_focused_app_id(sock: &str) -> Option<String> {
+    let mut stream = tokio::time::timeout(Duration::from_millis(100), UnixStream::connect(sock))
+        .await
+        .ok()?
+        .ok()?;
+    // i3/Sway IPC header: "i3-ipc" + payload len (0) + type (4 = GET_TREE).
+    let mut req = [0u8; 14];
+    req[..6].copy_from_slice(b"i3-ipc");
+    req[10..14].copy_from_slice(&4u32.to_ne_bytes());
+    stream.write_all(&req).await.ok()?;
+    let mut hdr = [0u8; 14];
+    tokio::time::timeout(Duration::from_millis(100), stream.read_exact(&mut hdr))
+        .await
+        .ok()?
+        .ok()?;
+    if &hdr[..6] != b"i3-ipc" {
+        return None;
+    }
+    let len = u32::from_ne_bytes(hdr[6..10].try_into().ok()?) as usize;
+    if len > 4 << 20 {
+        return None;
+    }
+    let mut body = vec![0u8; len];
+    tokio::time::timeout(Duration::from_millis(150), stream.read_exact(&mut body))
+        .await
+        .ok()?
+        .ok()?;
+    let val: serde_json::Value = serde_json::from_slice(&body).ok()?;
+    find_sway_focused(&val)
+}
+
+fn find_sway_focused(node: &serde_json::Value) -> Option<String> {
+    if node.get("focused").and_then(|v| v.as_bool()) == Some(true) {
+        if let Some(app_id) = node
+            .get("app_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            return Some(app_id.to_owned());
+        }
+        if let Some(cls) = node
+            .pointer("/window_properties/class")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            return Some(cls.to_owned());
+        }
+    }
+    for key in ["nodes", "floating_nodes"] {
+        if let Some(children) = node.get(key).and_then(|v| v.as_array()) {
+            for child in children {
+                if let Some(found) = find_sway_focused(child) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+const KWIN_FOCUS_PATH: &str = "/io/github/amjad50/imla/Focus";
+const KWIN_FOCUS_IFACE: &str = "io.github.amjad50.imla.Focus";
+const KWIN_SCRIPT_NAME: &str = "imla_focus_probe";
+
+struct FocusCallback {
+    tx: Arc<Mutex<Option<oneshot::Sender<String>>>>,
+}
+
+#[zbus::interface(name = "io.github.amjad50.imla.Focus")]
+impl FocusCallback {
+    #[zbus(name = "Report")]
+    fn report(&self, class: String) {
+        if let Some(tx) = self.tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = tx.send(class);
+        }
+    }
+}
+
+struct KwinFocus {
+    conn: zbus::Connection,
+    tx: Arc<Mutex<Option<oneshot::Sender<String>>>>,
+    script_path: PathBuf,
+}
+
+impl KwinFocus {
+    async fn connect() -> Result<Self> {
+        let conn = zbus::Connection::session()
+            .await
+            .context("connecting to session D-Bus")?;
+        let unique = conn
+            .unique_name()
+            .ok_or_else(|| anyhow!("session D-Bus has no unique name"))?
+            .to_string();
+        let tx = Arc::new(Mutex::new(None));
+        conn.object_server()
+            .at(KWIN_FOCUS_PATH, FocusCallback { tx: tx.clone() })
+            .await
+            .context("registering KWin focus callback")?;
+
+        let script_path = crate::paths::runtime_dir().join("imla-focus.js");
+        let js = format!(
+            "var w = workspace.activeWindow;\n\
+             callDBus({unique:?}, {KWIN_FOCUS_PATH:?}, {KWIN_FOCUS_IFACE:?}, \"Report\", w ? String(w.resourceClass) : \"\");\n"
+        );
+        std::fs::write(&script_path, js)
+            .with_context(|| format!("writing {}", script_path.display()))?;
+        Ok(Self {
+            conn,
+            tx,
+            script_path,
+        })
+    }
+
+    async fn active_class(&self) -> Option<String> {
+        let path_str = self.script_path.to_str()?;
+        let scripting = zbus::Proxy::new(
+            &self.conn,
+            "org.kde.KWin",
+            "/Scripting",
+            "org.kde.kwin.Scripting",
+        )
+        .await
+        .ok()?;
+
+        let (tx, rx) = oneshot::channel();
+        *self.tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+
+        let mut id: i32 = scripting
+            .call("loadScript", &(path_str, KWIN_SCRIPT_NAME))
+            .await
+            .ok()?;
+        if id < 0 {
+            let _: std::result::Result<bool, _> =
+                scripting.call("unloadScript", &(KWIN_SCRIPT_NAME,)).await;
+            id = scripting
+                .call("loadScript", &(path_str, KWIN_SCRIPT_NAME))
+                .await
+                .ok()?;
+        }
+        if id < 0 {
+            return None;
+        }
+
+        let script_obj = format!("/Scripting/Script{id}");
+        if let Ok(script) = zbus::Proxy::new(
+            &self.conn,
+            "org.kde.KWin",
+            script_obj.as_str(),
+            "org.kde.kwin.Script",
+        )
+        .await
+        {
+            let _: std::result::Result<(), _> = script.call("run", &()).await;
+        }
+
+        let result = tokio::time::timeout(Duration::from_millis(150), rx)
+            .await
+            .ok()
+            .and_then(std::result::Result::ok)
+            .filter(|s| !s.is_empty());
+
+        let _: std::result::Result<bool, _> =
+            scripting.call("unloadScript", &(KWIN_SCRIPT_NAME,)).await;
+        result
+    }
+}
+
+impl Drop for KwinFocus {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.script_path);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -550,7 +894,31 @@ mod tests {
     }
 
     #[test]
+    fn terminal_app_detection() {
+        assert!(is_terminal_app("org.kde.konsole"));
+        assert!(is_terminal_app("Konsole"));
+        assert!(is_terminal_app("com.mitchellh.ghostty"));
+        assert!(is_terminal_app("kitty"));
+        assert!(is_terminal_app("Alacritty"));
+        assert!(is_terminal_app("org.wezfurlong.wezterm"));
+        assert!(is_terminal_app("foot"));
+        assert!(!is_terminal_app("zen"));
+        assert!(!is_terminal_app("firefox"));
+        assert!(!is_terminal_app("code"));
+        assert!(!is_terminal_app(""));
+    }
+
+    #[test]
     fn uinput_setup_matches_kernel_abi_size() {
         assert_eq!(std::mem::size_of::<UinputSetup>(), 92);
+    }
+
+    #[tokio::test]
+    #[ignore = "queries the live Wayland compositor"]
+    async fn focus_detector_reads_active_window() {
+        let mut detector = FocusDetector::default();
+        let app = detector.focused_app_id().await;
+        eprintln!("focused_app_id = {app:?}");
+        assert!(app.is_some());
     }
 }

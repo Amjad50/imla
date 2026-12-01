@@ -19,7 +19,7 @@ use crate::clean;
 use crate::config::{Cleanup, Config, Languages};
 use crate::hotkeys::Action;
 use crate::ipc::{Reply, Request, Status};
-use crate::output::{Keyboard, Saved, parse_chord, set_selections};
+use crate::output::{FocusDetector, Keyboard, Saved, parse_chord, set_selections};
 use crate::overlay::{OverlayAction, OverlayHandle, PillState};
 use crate::polish::Polisher;
 use crate::recorder::Recorder;
@@ -35,8 +35,12 @@ use crate::{audio, paths};
 const IN_FLIGHT: usize = 3;
 /// Attempts per provider before falling back to the next one.
 const ATTEMPTS: u32 = 3;
-/// The clipboard is put back once pastes have paused this long.
+/// The clipboard is put back (or consolidated in live-paste mode) once pastes
+/// have paused this long.
 const RESTORE_AFTER: Duration = Duration::from_millis(600);
+/// Time for the Wayland selection offer to flush and reach the focused window
+/// before the paste keys are pressed.
+const CLIPBOARD_SETTLE: Duration = Duration::from_millis(40);
 /// Time for the focused app to read the selection before it changes again.
 const PASTE_SETTLE: Duration = Duration::from_millis(120);
 
@@ -136,6 +140,10 @@ pub async fn run() -> Result<()> {
         "none" => None,
         chord => Some(parse_chord(chord)?),
     };
+    let terminal_chord = match config.output.terminal_paste.as_str() {
+        "none" => None,
+        chord => Some(parse_chord(chord)?),
+    };
     let (typist, typed) = mpsc::unbounded_channel();
 
     let (overlay_tx, overlay_rx) = mpsc::unbounded_channel();
@@ -226,7 +234,12 @@ pub async fn run() -> Result<()> {
         tray,
         sounds: config.ui.sounds,
     });
-    tokio::spawn(run_typist(typed, chord, config.output.restore_clipboard));
+    tokio::spawn(run_typist(
+        typed,
+        chord,
+        terminal_chord,
+        config.output.restore_clipboard,
+    ));
     let keep = Duration::from_secs(u64::from(config.history.keep_days) * 86_400);
     let max_size = config.history.max_size;
     tokio::spawn({
@@ -1062,13 +1075,18 @@ struct Typed {
 /// clipboard and pasted, then the selections are restored once pastes pause.
 /// Without key injection (or when `output.paste = "none"`), the clipboard
 /// holds the whole dictation so far.
-async fn run_typist(rx: mpsc::UnboundedReceiver<Typed>, chord: Option<Vec<u32>>, restore: bool) {
+async fn run_typist(
+    rx: mpsc::UnboundedReceiver<Typed>,
+    chord: Option<Vec<u32>>,
+    terminal_chord: Option<Vec<u32>>,
+    restore: bool,
+) {
     let Some(chord) = chord else {
         tracing::info!("output.paste = none; dictated text goes to the clipboard");
         return copy_parts(rx).await;
     };
     match tokio::task::spawn_blocking(Keyboard::connect).await {
-        Ok(Ok(keyboard)) => paste_parts(rx, keyboard, chord, restore).await,
+        Ok(Ok(keyboard)) => paste_parts(rx, keyboard, chord, terminal_chord, restore).await,
         Ok(Err(e)) => {
             tracing::warn!("cannot press paste keys, text will only reach the clipboard: {e:#}");
             copy_parts(rx).await
@@ -1084,17 +1102,33 @@ async fn paste_parts(
     mut rx: mpsc::UnboundedReceiver<Typed>,
     mut keyboard: Keyboard,
     chord: Vec<u32>,
+    terminal_chord: Option<Vec<u32>>,
     restore: bool,
 ) {
     let mut saved: Option<Saved> = None;
+    let mut focus = FocusDetector::default();
+    // When `!restore`, keep track of multi-part dictations (live-paste mode) so
+    // the full text lands on the clipboard once parts finish arriving.
+    let mut current_dictation = String::new();
+    let mut full_text = String::new();
+    let mut parts_in_dictation = 0usize;
+    let mut needs_full_copy = false;
+
     loop {
-        let next = if saved.is_some() {
+        let next = if saved.is_some() || needs_full_copy {
             tokio::select! {
                 typed = rx.recv() => typed,
                 _ = tokio::time::sleep(RESTORE_AFTER) => {
-                    let saved = saved.take().expect("checked above");
-                    if let Ok(Err(e)) = tokio::task::spawn_blocking(move || saved.restore()).await {
-                        tracing::warn!("restoring the clipboard: {e:#}");
+                    if let Some(saved) = saved.take() {
+                        if let Ok(Err(e)) = tokio::task::spawn_blocking(move || saved.restore()).await {
+                            tracing::warn!("restoring the clipboard: {e:#}");
+                        }
+                    } else if needs_full_copy {
+                        needs_full_copy = false;
+                        let copy = full_text.clone();
+                        if let Ok(Err(e)) = tokio::task::spawn_blocking(move || set_selections(&copy, false)).await {
+                            tracing::warn!("updating clipboard with full dictation: {e:#}");
+                        }
                     }
                     continue;
                 }
@@ -1102,17 +1136,41 @@ async fn paste_parts(
         } else {
             rx.recv().await
         };
-        let Some(Typed { text, .. }) = next else {
+        let Some(Typed { dictation, text }) = next else {
             break;
         };
         if restore && saved.is_none() {
             saved = tokio::task::spawn_blocking(Saved::read).await.ok();
         }
-        if let Ok(Err(e)) = tokio::task::spawn_blocking(move || set_selections(&text)).await {
+        if !restore {
+            if dictation != current_dictation {
+                current_dictation = dictation;
+                full_text.clear();
+                parts_in_dictation = 0;
+            }
+            full_text.push_str(&text);
+            parts_in_dictation += 1;
+            needs_full_copy = parts_in_dictation > 1;
+        }
+        if let Ok(Err(e)) =
+            tokio::task::spawn_blocking(move || set_selections(&text, restore)).await
+        {
             tracing::error!("clipboard: {e:#}");
             continue;
         }
-        let keys = chord.clone();
+        let use_terminal = if terminal_chord.is_some() {
+            let ((), is_term) =
+                tokio::join!(tokio::time::sleep(CLIPBOARD_SETTLE), focus.is_terminal());
+            is_term
+        } else {
+            tokio::time::sleep(CLIPBOARD_SETTLE).await;
+            false
+        };
+        let keys = if use_terminal {
+            terminal_chord.as_ref().unwrap_or(&chord).clone()
+        } else {
+            chord.clone()
+        };
         let (kb, pressed) = tokio::task::spawn_blocking(move || {
             let res = keyboard.press(&keys);
             (keyboard, res)
