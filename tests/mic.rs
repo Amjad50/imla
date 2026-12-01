@@ -1,5 +1,7 @@
 //! The real microphone: `cargo test --test mic -- --ignored`
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use imla::recorder::Recorder;
@@ -19,6 +21,7 @@ fn records_to_live_pcm_while_running() {
         live.clone(),
         tx,
         None,
+        Arc::new(AtomicBool::new(true)),
     )
     .unwrap();
     std::thread::sleep(Duration::from_millis(1500));

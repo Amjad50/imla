@@ -20,6 +20,12 @@ pub enum Request {
     SetLanguage {
         language: String,
     },
+    /// Enable or disable live pause-cutting (`false` waits until Stop to paste).
+    SetLiveCut {
+        enabled: bool,
+    },
+    /// Toggle live pause-cutting on or off.
+    ToggleLiveCut,
     Status,
     /// Stream one JSON `Status` line whenever daemon state changes.
     Follow,
@@ -35,8 +41,15 @@ pub struct Status {
     /// The dictation in progress.
     pub dictation: Option<String>,
     pub language: String,
+    /// Whether pauses cut and paste live while dictating.
+    #[serde(default = "default_true")]
+    pub live_cut: bool,
     /// Parts cut but not typed yet.
     pub pending: usize,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

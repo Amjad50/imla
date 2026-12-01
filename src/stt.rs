@@ -96,10 +96,20 @@ impl OpenAi {
         language: Option<&str>,
         prompt: Option<&str>,
     ) -> Result<Transcript, Error> {
-        let file = reqwest::multipart::Part::bytes(flac)
-            .file_name("part.flac")
-            .mime_str("audio/flac")
-            .expect("static mime type");
+        self.transcribe_file(flac, "part.flac", language, prompt)
+            .await
+    }
+
+    /// Transcribes a whole audio file as is (ogg, opus, mp3, m4a, wav, webm, flac);
+    /// the provider decodes it, and `file_name`'s extension tells it the format.
+    pub async fn transcribe_file(
+        &self,
+        bytes: Vec<u8>,
+        file_name: &str,
+        language: Option<&str>,
+        prompt: Option<&str>,
+    ) -> Result<Transcript, Error> {
+        let file = reqwest::multipart::Part::bytes(bytes).file_name(file_name.to_owned());
         let mut form = reqwest::multipart::Form::new()
             .part("file", file)
             .text("model", self.model.clone())

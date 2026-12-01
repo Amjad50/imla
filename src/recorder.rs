@@ -24,7 +24,6 @@ pub struct Recorder {
 }
 
 /// What the recording thread and its handle share.
-#[derive(Default)]
 struct Shared {
     stop: AtomicBool,
     /// Cancelled: the speech in progress is thrown away instead of sent.
@@ -33,6 +32,8 @@ struct Shared {
     level: AtomicU32,
     /// Optional external loudness mirror (e.g. for the overlay waveform).
     level_out: Option<Arc<AtomicU32>>,
+    /// Live flag controlling whether pauses cut parts mid-dictation.
+    live_cut: Arc<AtomicBool>,
 }
 
 impl Recorder {
@@ -44,10 +45,14 @@ impl Recorder {
         live: PathBuf,
         parts: UnboundedSender<Part>,
         level_out: Option<Arc<AtomicU32>>,
+        live_cut: Arc<AtomicBool>,
     ) -> Result<Self> {
         let shared = Arc::new(Shared {
+            stop: AtomicBool::new(false),
+            discard_tail: AtomicBool::new(false),
+            level: AtomicU32::new(0),
             level_out,
-            ..Shared::default()
+            live_cut,
         });
         let (ready_tx, ready_rx) = mpsc::channel();
         let vad = Vad::new(vad_model)?;
@@ -150,8 +155,9 @@ fn record(
 
     let mut segmenter = Segmenter::new(params);
     let mut feed = |scored: Vec<(Vec<f32>, f32)>| {
+        let live_cut = shared.live_cut.load(Ordering::Relaxed);
         for (frame, prob) in scored {
-            if let Some(part) = segmenter.push(&frame, prob) {
+            if let Some(part) = segmenter.push_with_mode(&frame, prob, live_cut) {
                 let _ = parts.send(part);
             }
         }
@@ -186,7 +192,7 @@ fn record(
         feed(vad.push(&rest)?);
         feed(vad.flush()?);
         drop(feed);
-        if let Some(part) = segmenter.finish() {
+        for part in segmenter.finish_all() {
             let _ = parts.send(part);
         }
     }

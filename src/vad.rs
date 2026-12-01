@@ -199,6 +199,13 @@ impl Segmenter {
 
     /// Adds one frame; returns a part when this frame completes one.
     pub fn push(&mut self, frame: &[f32], prob: f32) -> Option<Part> {
+        self.push_with_mode(frame, prob, true)
+    }
+
+    /// Adds one frame. When `live_cut` is `false`, nothing is emitted while
+    /// speaking — call [`Segmenter::finish_all`] on stop to emit the whole
+    /// recording (splitting only if it exceeds `max_part`).
+    pub fn push_with_mode(&mut self, frame: &[f32], prob: f32, live_cut: bool) -> Option<Part> {
         let at = self.next();
         let energy = (frame.iter().map(|s| s * s).sum::<f32>() / frame.len().max(1) as f32).sqrt();
         self.samples.extend_from_slice(frame);
@@ -225,6 +232,10 @@ impl Segmenter {
         }
         self.speech = Some(speech);
 
+        if !live_cut {
+            return None;
+        }
+
         if at - speech.last_voiced >= self.p.pause {
             return self.end_part(speech);
         }
@@ -238,6 +249,35 @@ impl Segmenter {
     pub fn finish(&mut self) -> Option<Part> {
         let speech = self.speech?;
         self.end_part(speech)
+    }
+
+    /// Ends the dictation and returns all remaining speech as one or more
+    /// parts. When `live_cut` was disabled, a long recording exceeding
+    /// `max_part` is split cleanly at quiet valleys with overlap.
+    pub fn finish_all(&mut self) -> Vec<Part> {
+        let Some(speech) = self.speech else {
+            return Vec::new();
+        };
+        let keep_end = (speech.last_voiced + 1 + self.p.pad).min(self.next());
+        let keep_len = keep_end.saturating_sub(self.first);
+        self.samples.truncate(keep_len * FRAME);
+        self.probs.truncate(keep_len);
+        self.rms.truncate(keep_len);
+
+        let mut parts = Vec::new();
+        while self.probs.len() > self.p.max_part {
+            if let Some(part) = self.split_at_limit(self.p.max_part) {
+                parts.push(part);
+            } else {
+                break;
+            }
+        }
+        if let Some(s) = self.speech
+            && let Some(part) = self.end_part(s)
+        {
+            parts.push(part);
+        }
+        parts
     }
 
     /// Closes the part `pad` frames after its last voiced frame.
@@ -255,7 +295,11 @@ impl Segmenter {
     /// ~160 ms valley in the trailing `search` window, emit up to that cut,
     /// and retain `overlap` frames before the cut for the next part.
     fn split(&mut self) -> Option<Part> {
-        let len = self.probs.len();
+        self.split_at_limit(self.probs.len())
+    }
+
+    fn split_at_limit(&mut self, limit: usize) -> Option<Part> {
+        let len = limit.min(self.probs.len());
         let from = len.saturating_sub(self.p.search).max(1);
         let max_rms = self.rms[from..len].iter().copied().fold(0.0f32, f32::max);
         let score_at = |center: usize| -> f32 {
@@ -318,6 +362,38 @@ impl Segmenter {
             samples,
             overlapped,
         })
+    }
+
+    /// Splits a raw 16 kHz audio slice in half near its quietest ~160 ms energy
+    /// valley (within the middle 40% of the clip), keeping `overlap` samples of
+    /// audio context on the second half for boundary deduplication.
+    pub fn split_samples_fallback(samples: &[f32], overlap: usize) -> Option<(Vec<f32>, Vec<f32>)> {
+        let total_frames = samples.len() / FRAME;
+        if total_frames < 16 {
+            return None;
+        }
+        let lo_frame = (total_frames * 3) / 10;
+        let hi_frame = ((total_frames * 7) / 10).max(lo_frame + 1);
+        let frame_rms = |f: usize| -> f32 {
+            let slice = &samples[f * FRAME..(f + 1) * FRAME];
+            (slice.iter().map(|s| s * s).sum::<f32>() / FRAME as f32).sqrt()
+        };
+        let rms: Vec<f32> = (0..total_frames).map(frame_rms).collect();
+        let cut_frame = (lo_frame..hi_frame)
+            .min_by(|&a, &b| {
+                let avg = |c: usize| -> f32 {
+                    let s = c.saturating_sub(2).max(lo_frame);
+                    let e = (c + 3).min(hi_frame);
+                    rms[s..e].iter().sum::<f32>() / (e - s).max(1) as f32
+                };
+                avg(a).total_cmp(&avg(b))
+            })
+            .unwrap_or(total_frames / 2);
+        let cut = cut_frame * FRAME;
+        let ov = overlap.min(cut / 2);
+        let left = samples[..cut].to_vec();
+        let right = samples[cut - ov..].to_vec();
+        Some((left, right))
     }
 
     fn drop_front(&mut self, n: usize) {
@@ -433,5 +509,36 @@ mod tests {
         assert!(parts.iter().all(|&(a, b)| b - a < 100), "{parts:?}");
         assert_eq!(parts.first().unwrap().0, 0);
         assert_eq!(parts.last().unwrap().1, 449);
+    }
+
+    #[test]
+    fn live_cut_disabled_waits_until_stop_and_splits_only_if_over_limit() {
+        let mut cfg = params();
+        cfg.overlap = 4;
+        let mut seg = Segmenter::new(cfg);
+        // Long pause in the middle + exceeds max_part (100): nothing emitted mid-recording.
+        let stream = probs(&[(0.9, 40), (0.0, 25), (0.9, 80), (0.0, 20)]);
+        for (i, &prob) in stream.iter().enumerate() {
+            assert!(
+                seg.push_with_mode(&[i as f32; FRAME], prob, false)
+                    .is_none()
+            );
+        }
+        let parts = seg.finish_all();
+        assert_eq!(parts.len(), 2);
+        assert!(!parts[0].overlapped);
+        assert!(parts[1].overlapped);
+    }
+
+    #[test]
+    fn fallback_split_finds_quiet_middle_and_keeps_overlap() {
+        let mut audio = vec![0.5f32; 40 * FRAME];
+        // Make frames 18..23 silent in the middle.
+        for s in &mut audio[18 * FRAME..23 * FRAME] {
+            *s = 0.0;
+        }
+        let (left, right) = Segmenter::split_samples_fallback(&audio, 2 * FRAME).unwrap();
+        assert!((17 * FRAME..=23 * FRAME).contains(&left.len()));
+        assert_eq!(left.len() + right.len(), audio.len() + 2 * FRAME);
     }
 }

@@ -60,6 +60,8 @@ struct Shared {
     pending: AtomicUsize,
     /// Whether the microphone is actively recording.
     recording: AtomicBool,
+    /// Whether pauses cut and paste live while dictating (`false` waits until Stop).
+    live_cut: Arc<AtomicBool>,
     /// Active dictation id while recording (for instant status snapshots).
     dictation_id: std::sync::Mutex<Option<String>>,
     /// Broadcasts daemon status snapshots to `imla status --follow` clients.
@@ -117,6 +119,7 @@ pub async fn run() -> Result<()> {
         .clone()
         .filter(|l| languages.contains(l))
         .unwrap_or_else(|| languages[0].clone());
+    let live_cut = state.live_cut.unwrap_or(config.segmentation.live_cut);
 
     // Portals key permissions and shortcuts by app id; say who we are first.
     match crate::APP_ID.try_into() {
@@ -156,6 +159,7 @@ pub async fn run() -> Result<()> {
         match TrayHandle::spawn(
             languages.clone(),
             language.clone(),
+            live_cut,
             config.hotkeys.dictate.clone(),
             config.hotkeys.next_language.clone(),
             data.clone(),
@@ -196,6 +200,7 @@ pub async fn run() -> Result<()> {
         recording: false,
         dictation: None,
         language: language.clone(),
+        live_cut,
         pending: 0,
     };
     let shared = Arc::new(Shared {
@@ -214,6 +219,7 @@ pub async fn run() -> Result<()> {
         in_flight: Semaphore::new(IN_FLIGHT),
         pending: AtomicUsize::new(0),
         recording: AtomicBool::new(false),
+        live_cut: Arc::new(AtomicBool::new(live_cut)),
         dictation_id: std::sync::Mutex::new(None),
         status_tx: watch::channel(initial_status).0,
         overlay,
@@ -344,6 +350,7 @@ fn publish_status(shared: &Shared) {
             .unwrap_or_else(|e| e.into_inner())
             .clone(),
         language: shared.language.borrow().clone(),
+        live_cut: shared.live_cut.load(Ordering::Relaxed),
         pending: shared.pending.load(Ordering::Relaxed),
     };
     shared.status_tx.send_if_modified(|cur| {
@@ -362,6 +369,7 @@ async fn status(shared: &Shared, current: &Current) -> Status {
         recording: current.is_some(),
         dictation: current.as_ref().map(|a| a.dictation.clone()),
         language: shared.language.borrow().clone(),
+        live_cut: shared.live_cut.load(Ordering::Relaxed),
         pending: shared.pending.load(Ordering::Relaxed),
     }
 }
@@ -392,6 +400,11 @@ async fn handle(request: Request, shared: &Arc<Shared>, current: &Current) -> Re
             )
         }
         Request::SetLanguage { language } => set_language(shared, language, true),
+        Request::SetLiveCut { enabled } => set_live_cut(shared, enabled),
+        Request::ToggleLiveCut => {
+            let next = !shared.live_cut.load(Ordering::Relaxed);
+            set_live_cut(shared, next)
+        }
         Request::Status | Request::Follow => Ok(()),
         Request::Retry { id } => {
             shared.store.parts(&id)?;
@@ -472,6 +485,7 @@ fn spawn_tray_actions(
                 TrayAction::Cancel => stop(&shared, &current, true).await,
                 TrayAction::NextLanguage => handle(Request::NextLanguage, &shared, &current).await,
                 TrayAction::SelectLanguage(language) => set_language(&shared, language, true),
+                TrayAction::SetLiveCut(enabled) => set_live_cut(&shared, enabled),
                 TrayAction::CopyText(text) => {
                     tokio::task::spawn_blocking(move || crate::output::copy_to_clipboard(&text))
                         .await
@@ -526,6 +540,20 @@ fn set_language(shared: &Shared, language: String, flash: bool) -> Result<()> {
     state.save_to(&State::path())
 }
 
+fn set_live_cut(shared: &Shared, enabled: bool) -> Result<()> {
+    tracing::info!("live_cut: {enabled}");
+    shared.live_cut.store(enabled, Ordering::Relaxed);
+    publish_status(shared);
+    if let Some(tray) = shared.tray.clone() {
+        tokio::spawn(async move {
+            tray.set_live_cut(enabled).await;
+        });
+    }
+    let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+    state.live_cut = Some(enabled);
+    state.save_to(&State::path())
+}
+
 async fn start(shared: &Arc<Shared>, current: &Current) -> Result<()> {
     let mut current = current.lock().await;
     if current.is_some() {
@@ -541,13 +569,14 @@ async fn start(shared: &Arc<Shared>, current: &Current) -> Result<()> {
     let dictation = shared.store.begin()?;
     let (parts_tx, parts_rx) = mpsc::unbounded_channel();
     let level_out = shared.overlay.as_ref().map(OverlayHandle::level_slot);
+    let live_cut = shared.live_cut.clone();
     let started = tokio::task::spawn_blocking({
         let (params, model, live) = (
             shared.params,
             shared.vad_model.clone(),
             dictation.live_audio(),
         );
-        move || Recorder::start(params, &model, live, parts_tx, level_out)
+        move || Recorder::start(params, &model, live, parts_tx, level_out, live_cut)
     })
     .await?;
     let recorder = match started {
@@ -623,6 +652,7 @@ async fn pipeline(
         async move {
             let mut first = true;
             let mut prev_text = String::new();
+            let mut deferred = String::new();
             while let Some((overlapped, part)) = order_rx.recv().await {
                 let text = part
                     .await
@@ -640,13 +670,31 @@ async fn pipeline(
                     && !cancelled.load(Ordering::Relaxed)
                 {
                     prev_text = text.clone();
-                    let text = if first { text } else { format!(" {text}") };
-                    let dictation = id.clone();
-                    let _ = shared.typist.send(Typed { dictation, text });
-                    first = false;
+                    if shared.live_cut.load(Ordering::Relaxed) {
+                        let text = if first { text } else { format!(" {text}") };
+                        let dictation = id.clone();
+                        let _ = shared.typist.send(Typed { dictation, text });
+                        first = false;
+                    } else {
+                        if !deferred.is_empty() {
+                            deferred.push(' ');
+                        }
+                        deferred.push_str(&text);
+                    }
                 }
                 shared.pending.fetch_sub(1, Ordering::Relaxed);
                 sync_pill(&shared);
+            }
+            if !deferred.is_empty() && !cancelled.load(Ordering::Relaxed) {
+                let text = if first {
+                    deferred
+                } else {
+                    format!(" {deferred}")
+                };
+                let _ = shared.typist.send(Typed {
+                    dictation: id,
+                    text,
+                });
             }
         }
     });
@@ -661,6 +709,7 @@ async fn pipeline(
         // applies to the sentence being spoken.
         let language = Some(shared.language.borrow().clone()).filter(|l| l != "auto");
         let saved = save_part(&shared, &dictation, seq, &part, language.as_deref()).await;
+        let samples = part.samples;
         let job = tokio::spawn({
             let (shared, id) = (shared.clone(), dictation.id.clone());
             async move {
@@ -671,7 +720,7 @@ async fn pipeline(
                         return None;
                     }
                 };
-                transcribe_part(&shared, &id, seq, flac, language.as_deref()).await
+                transcribe_part(&shared, &id, seq, flac, Some(samples), language.as_deref()).await
             }
         });
         let _ = order_tx.send((overlapped, job));
@@ -703,19 +752,50 @@ async fn save_part(
     Ok(flac)
 }
 
+/// Minimum audio length (in samples) eligible for automatic split-fallback on
+/// provider failure (20 seconds at 16 kHz).
+const MIN_FALLBACK_SPLIT_SAMPLES: usize = 20 * vad::RATE;
+/// Maximum recursive bisection depth when splitting a failing part.
+const MAX_FALLBACK_DEPTH: u8 = 4;
+
 /// Transcribes one saved part, runs text cleanup and optional LLM polish,
 /// records raw + cleaned text in history, and returns `None` if failed or filtered.
+///
+/// If the provider rejects a large part (e.g. HTTP 413 payload too large) and
+/// raw `samples` are available, automatically splits the audio at quiet valleys
+/// with 1.5 s overlap and transcribes the splits one by one.
 async fn transcribe_part(
     shared: &Shared,
     id: &str,
     seq: u32,
     flac: Vec<u8>,
+    samples: Option<Vec<f32>>,
     language: Option<&str>,
 ) -> Option<String> {
     let _permit = shared.in_flight.acquire().await.ok()?;
     let began = Instant::now();
     let prompt = shared.language_config.prompt_for(language);
-    match transcribe(&shared.providers, flac, language, prompt).await {
+    let outcome = match transcribe(&shared.providers, flac, language, prompt).await {
+        Ok(ok) => Ok(ok),
+        Err((message, attempts)) => {
+            if let Some(pcm) = samples
+                && pcm.len() >= MIN_FALLBACK_SPLIT_SAMPLES
+            {
+                tracing::warn!(
+                    "part {seq} of {id} failed ({message}); falling back to split transcription"
+                );
+                transcribe_split_fallback(shared, &pcm, language, prompt, 0)
+                    .await
+                    .map(|(name, model, transcript, extra_attempts)| {
+                        (name, model, transcript, attempts + extra_attempts)
+                    })
+                    .map_err(|(err, extra_attempts)| (err, attempts + extra_attempts))
+            } else {
+                Err((message, attempts))
+            }
+        }
+    };
+    match outcome {
         Ok((name, model, transcript, attempts)) => {
             let mut text = clean::clean_transcript(&transcript, &shared.cleanup);
             if !text.is_empty()
@@ -758,6 +838,84 @@ async fn transcribe_part(
             None
         }
     }
+}
+
+type TranscribeResult = Result<(String, String, Transcript, u32), (String, u32)>;
+
+/// Recursively bisects `samples` at its quietest middle energy valley (with
+/// 1.5 s overlap) and transcribes the pieces sequentially, deduplicating the
+/// overlap boundary.
+fn transcribe_split_fallback<'a>(
+    shared: &'a Shared,
+    samples: &'a [f32],
+    language: Option<&'a str>,
+    prompt: Option<&'a str>,
+    depth: u8,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = TranscribeResult> + Send + 'a>> {
+    Box::pin(async move {
+        let overlap = vad::frames(Duration::from_millis(1500)) * vad::FRAME;
+        let Some((left, right)) = vad::Segmenter::split_samples_fallback(samples, overlap) else {
+            return Err(("audio too short to split further".into(), 0));
+        };
+        let mut total_attempts = 0u32;
+        let mut last_name = String::new();
+        let mut last_model = String::new();
+        let mut detected_lang = None;
+        let mut combined = String::new();
+
+        for (idx, chunk) in [left, right].into_iter().enumerate() {
+            let chunk_for_flac = chunk.clone();
+            let flac = tokio::task::spawn_blocking(move || audio::flac(&chunk_for_flac))
+                .await
+                .map_err(|e| (format!("flac task failed: {e}"), total_attempts))?
+                .map_err(|e| (format!("flac encode failed: {e:#}"), total_attempts))?;
+
+            let res = match transcribe(&shared.providers, flac, language, prompt).await {
+                Ok(ok) => ok,
+                Err((err, att)) => {
+                    total_attempts += att;
+                    if depth + 1 < MAX_FALLBACK_DEPTH && chunk.len() >= MIN_FALLBACK_SPLIT_SAMPLES {
+                        transcribe_split_fallback(shared, &chunk, language, prompt, depth + 1)
+                            .await
+                            .map_err(|(e, a)| (e, total_attempts + a))?
+                    } else {
+                        return Err((err, total_attempts));
+                    }
+                }
+            };
+            let (name, model, transcript, att) = res;
+            total_attempts += att;
+            last_name = name;
+            last_model = model;
+            if detected_lang.is_none() {
+                detected_lang = transcript.language.clone();
+            }
+            let piece = clean::clean_transcript(&transcript, &shared.cleanup);
+            let piece = if idx > 0 && !combined.is_empty() && !piece.is_empty() {
+                clean::strip_overlap(&combined, &piece)
+            } else {
+                piece
+            };
+            if !piece.is_empty() {
+                if !combined.is_empty() {
+                    combined.push(' ');
+                }
+                combined.push_str(&piece);
+            }
+        }
+
+        Ok((
+            last_name,
+            last_model,
+            Transcript {
+                text: combined,
+                language: detected_lang,
+                avg_logprob: None,
+                no_speech_prob: None,
+            },
+            total_attempts,
+        ))
+    })
 }
 
 /// Tries each provider in order, retrying what can be retried.
@@ -811,7 +969,7 @@ async fn retry(shared: &Shared, id: &str) -> Result<String> {
         let flac = tokio::fs::read(&audio)
             .await
             .with_context(|| format!("reading {}", audio.display()))?;
-        let text = transcribe_part(shared, id, part.seq, flac, part.language.as_deref())
+        let text = transcribe_part(shared, id, part.seq, flac, None, part.language.as_deref())
             .await
             .ok_or_else(|| anyhow!("part {} failed again", part.seq))?;
         texts.push(text);
@@ -875,7 +1033,7 @@ async fn recover_one(shared: &Shared, dictation: &Dictation, after: Duration) ->
     for part in parts.into_iter().filter(|p| p.end() > after) {
         seq += 1;
         let flac = save_part(shared, dictation, seq, &part, None).await?;
-        transcribe_part(shared, &dictation.id, seq, flac, None).await;
+        transcribe_part(shared, &dictation.id, seq, flac, Some(part.samples), None).await;
         recovered += 1;
     }
     shared.store.finish(dictation, "recovered")?;

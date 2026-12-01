@@ -25,6 +25,8 @@ enum Command {
     Cancel,
     /// Show the language, or change it: `next`, or a code such as `ar`.
     Lang { language: Option<String> },
+    /// Show or change live pause-cutting: `on`, `off`, or `toggle` (`off` waits until Stop).
+    Live { mode: Option<String> },
     /// Show what the daemon is doing (pass --follow for streaming JSON, e.g. Waybar/Quickshell).
     Status {
         /// Stream one JSON object per line as daemon state changes.
@@ -42,6 +44,16 @@ enum Command {
     },
     /// Transcribe a dictation's failed parts again; its text goes to the clipboard.
     Retry { id: String },
+    /// Transcribe audio files (e.g. voice notes) with the first provider and print the text.
+    Transcribe {
+        files: Vec<std::path::PathBuf>,
+        /// ISO-639-1 code such as `en` or `ar`; detected when left out.
+        #[arg(short, long)]
+        language: Option<String>,
+        /// Model to use instead of the provider's configured one.
+        #[arg(short, long)]
+        model: Option<String>,
+    },
     /// Print the effective configuration and check the providers' keys.
     Config,
     /// Interactive setup wizard: writes config.toml and installs the user service.
@@ -68,6 +80,11 @@ async fn main() -> Result<()> {
         Command::Daemon => return imla::daemon::run().await,
         Command::History { id, limit } => return history(id, limit),
         Command::Config => return show_config(),
+        Command::Transcribe {
+            files,
+            language,
+            model,
+        } => return transcribe(files, language, model).await,
         Command::Setup => return imla::setup::setup().await,
         Command::Doctor => return imla::setup::doctor().await,
         Command::Install => return imla::install::install(),
@@ -101,6 +118,13 @@ async fn main() -> Result<()> {
         Command::Lang {
             language: Some(language),
         } => Request::SetLanguage { language },
+        Command::Live { mode: None } => Request::Status,
+        Command::Live { mode: Some(m) } => match m.to_ascii_lowercase().as_str() {
+            "on" | "true" | "1" | "enable" => Request::SetLiveCut { enabled: true },
+            "off" | "false" | "0" | "disable" => Request::SetLiveCut { enabled: false },
+            "toggle" => Request::ToggleLiveCut,
+            other => anyhow::bail!("expected on, off, or toggle (got {other:?})"),
+        },
         Command::Retry { id } => Request::Retry { id },
     };
     print_status(&ipc::send(&request).await?);
@@ -112,11 +136,12 @@ fn print_status(s: &Status) {
         Some(id) => format!("recording {id}"),
         None => "idle".into(),
     };
+    let mode = if s.live_cut { "live" } else { "on-stop" };
     let pending = match s.pending {
         0 => String::new(),
         n => format!(", {n} part(s) pending"),
     };
-    println!("{what}, language {}{pending}", s.language);
+    println!("{what}, language {}, mode {mode}{pending}", s.language);
 }
 
 fn history(id: Option<String>, limit: u32) -> Result<()> {
@@ -175,6 +200,49 @@ fn preview(text: &str) -> String {
     } else {
         short
     }
+}
+
+async fn transcribe(
+    files: Vec<std::path::PathBuf>,
+    language: Option<String>,
+    model: Option<String>,
+) -> Result<()> {
+    let config = config::Config::load()?;
+    let name = config
+        .transcription
+        .providers
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("no providers in transcription.providers"))?;
+    let mut settings = config.provider.get(name).cloned().unwrap_or_default();
+    settings.model = model.or(settings.model);
+    let provider = imla::stt::OpenAi::new(name, &settings)?;
+    let prompt = config.languages.prompt_for(language.as_deref());
+    let mut failed = false;
+    for path in &files {
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "audio".into());
+        let result = match std::fs::read(path) {
+            Ok(bytes) => provider
+                .transcribe_file(bytes, &file_name, language.as_deref(), prompt)
+                .await
+                .map_err(anyhow::Error::from),
+            Err(e) => Err(e.into()),
+        };
+        match result {
+            Ok(t) if files.len() == 1 => println!("{}", t.text),
+            Ok(t) => println!("## {file_name}\n\n{}\n", t.text),
+            Err(e) => {
+                failed = true;
+                eprintln!("{}: {e:#}", path.display());
+            }
+        }
+    }
+    if failed {
+        std::process::exit(1);
+    }
+    Ok(())
 }
 
 fn show_config() -> Result<()> {

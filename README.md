@@ -56,7 +56,7 @@ On KDE Plasma, add your user to the `input` group once (`sudo usermod -aG input 
 | `F8` | Cycle dictation language |
 | Tray left-click | Toggle dictation |
 | Tray middle-click | Cycle language |
-| Tray right-click | Language menu & recent dictations |
+| Tray right-click | Live-paste toggle, language menu & recent dictations |
 
 ## Configuration
 
@@ -80,9 +80,11 @@ api_key = { file = "~/.config/imla/groq.key" } # or { env = "GROQ_API_KEY" } / {
 ```sh
 imla toggle | start | stop | cancel
 imla lang [next | <code>]
+imla live [on | off | toggle]
 imla status [--follow | --json]
 imla history [id]
 imla retry <id>
+imla transcribe [-l <lang>] [-m <model>] <file>...   # voice notes etc. (ogg, opus, mp3, m4a, wav, webm, flac)
 imla doctor
 ```
 

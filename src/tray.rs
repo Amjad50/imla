@@ -28,6 +28,7 @@ pub enum TrayAction {
     Cancel,
     NextLanguage,
     SelectLanguage(String),
+    SetLiveCut(bool),
     CopyText(String),
     Quit,
 }
@@ -38,9 +39,11 @@ pub struct TrayHandle {
 }
 
 impl TrayHandle {
+    #[allow(clippy::too_many_arguments)]
     pub async fn spawn(
         languages: Vec<String>,
         initial_language: String,
+        initial_live_cut: bool,
         dictate_key: String,
         next_lang_key: String,
         data_dir: PathBuf,
@@ -54,6 +57,7 @@ impl TrayHandle {
             state: PillState::Idle,
             languages,
             active,
+            live_cut: initial_live_cut,
             dictate_key,
             next_lang_key,
             data_dir,
@@ -81,6 +85,10 @@ impl TrayHandle {
             .await;
     }
 
+    pub async fn set_live_cut(&self, enabled: bool) {
+        self.inner.update(move |t| t.live_cut = enabled).await;
+    }
+
     pub async fn shutdown(&self) {
         self.inner.shutdown().await;
     }
@@ -90,6 +98,7 @@ struct ImlaTray {
     state: PillState,
     languages: Vec<String>,
     active: usize,
+    live_cut: bool,
     dictate_key: String,
     next_lang_key: String,
     data_dir: PathBuf,
@@ -166,8 +175,9 @@ impl ksni::Tray for ImlaTray {
             PillState::Processing => "Transcribing…",
         };
         let lang = lang_label(self.current_language());
+        let mode = if self.live_cut { "Live" } else { "On stop" };
         let description = format!(
-            "{state} · Language: {lang}\nLeft-click: dictate ({}) · Middle-click: switch language ({})",
+            "{state} · {lang} · {mode}\nLeft-click: dictate ({}) · Middle-click: switch language ({})",
             self.dictate_key, self.next_lang_key
         );
         ksni::ToolTip {
@@ -231,6 +241,21 @@ impl ksni::Tray for ImlaTray {
                 .into(),
             );
         }
+
+        items.push(MenuItem::Separator);
+
+        items.push(
+            CheckmarkItem {
+                label: "Live paste on pauses".into(),
+                checked: self.live_cut,
+                activate: Box::new(|this: &mut Self| {
+                    this.live_cut = !this.live_cut;
+                    let _ = this.actions.send(TrayAction::SetLiveCut(this.live_cut));
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
 
         items.push(MenuItem::Separator);
 
