@@ -42,12 +42,16 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
           mkdir -p /tmp/arm64-sysroot /tmp/arm64-debs
-          BASE="http://ports.ubuntu.com/ubuntu-ports/pool/main/a/alsa-lib"
-          for pkg in \
-            libasound2_1.2.6.1-1ubuntu1.3_arm64.deb \
-            libasound2-dev_1.2.6.1-1ubuntu1.3_arm64.deb; do
-            curl -fsSL --retry 3 "$BASE/$pkg" -o "/tmp/arm64-debs/$pkg"
-            dpkg-deb -x "/tmp/arm64-debs/$pkg" /tmp/arm64-sysroot
+          # Look the files up in the index: superseded updates leave the pool.
+          PORTS="http://ports.ubuntu.com/ubuntu-ports"
+          curl -fsSL --retry 3 "$PORTS/dists/jammy-updates/main/binary-arm64/Packages.gz" \
+            | gunzip > /tmp/arm64-debs/Packages
+          for pkg in libasound2 libasound2-dev; do
+            file=$(awk -v p="$pkg" '$1 == "Package:" { hit = ($2 == p) }
+              hit && $1 == "Filename:" { print $2; exit }' /tmp/arm64-debs/Packages)
+            [[ -n "$file" ]] || { echo "no $pkg in jammy-updates"; exit 1; }
+            curl -fsSL --retry 3 "$PORTS/$file" -o "/tmp/arm64-debs/${file##*/}"
+            dpkg-deb -x "/tmp/arm64-debs/${file##*/}" /tmp/arm64-sysroot
           done
           sed -i 's|^prefix=/usr|prefix=/tmp/arm64-sysroot/usr|' \
             /tmp/arm64-sysroot/usr/lib/aarch64-linux-gnu/pkgconfig/alsa.pc
