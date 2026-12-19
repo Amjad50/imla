@@ -208,14 +208,26 @@ async fn transcribe(
     model: Option<String>,
 ) -> Result<()> {
     let config = config::Config::load()?;
-    let name = config
-        .transcription
-        .providers
-        .first()
-        .ok_or_else(|| anyhow::anyhow!("no providers in transcription.providers"))?;
-    let mut settings = config.provider.get(name).cloned().unwrap_or_default();
-    settings.model = model.or(settings.model);
-    let provider = imla::stt::OpenAi::new(name, &settings)?;
+    let (chain, errors) = match model {
+        // `-m` pins one model of the first provider.
+        Some(model) => {
+            let name = config
+                .transcription
+                .providers
+                .first()
+                .ok_or_else(|| anyhow::anyhow!("no providers in transcription.providers"))?;
+            let mut settings = config.provider.get(name).cloned().unwrap_or_default();
+            settings.model = vec![model];
+            imla::stt::Chain::new([(name.as_str(), &settings)])
+        }
+        None => imla::stt::Chain::from_config(&config),
+    };
+    if chain.is_empty() {
+        if errors.is_empty() {
+            anyhow::bail!("no providers in transcription.providers");
+        }
+        anyhow::bail!("{}", errors.join("; "));
+    }
     let prompt = config.languages.prompt_for(language.as_deref());
     let mut failed = false;
     for path in &files {
@@ -224,10 +236,11 @@ async fn transcribe(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "audio".into());
         let result = match std::fs::read(path) {
-            Ok(bytes) => provider
-                .transcribe_file(bytes, &file_name, language.as_deref(), prompt)
+            Ok(bytes) => chain
+                .transcribe(bytes, &file_name, language.as_deref(), prompt)
                 .await
-                .map_err(anyhow::Error::from),
+                .map(|(_, _, t, _)| t)
+                .map_err(|(message, _)| anyhow::anyhow!(message)),
             Err(e) => Err(e.into()),
         };
         match result {

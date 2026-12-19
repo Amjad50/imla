@@ -114,7 +114,11 @@ impl Default for Transcription {
 #[serde(default, deny_unknown_fields)]
 pub struct Provider {
     pub base_url: Option<String>,
-    pub model: Option<String>,
+    /// One model, or several tried in order: providers limit each model on
+    /// its own (Groq's free tier: 100 requests a day each), so every extra
+    /// model adds its quota. Empty means the provider's default.
+    #[serde(deserialize_with = "one_or_many")]
+    pub model: Vec<String>,
     pub api_key: Option<Secret>,
     /// Requests per minute the client stays under.
     pub rpm: Option<u32>,
@@ -305,6 +309,19 @@ pub fn expand_home(path: &str) -> PathBuf {
     }
 }
 
+fn one_or_many<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged, expecting = "a model name or a list of them")]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match OneOrMany::deserialize(d)? {
+        OneOrMany::One(model) => vec![model],
+        OneOrMany::Many(models) => models,
+    })
+}
+
 fn duration<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
     let text = String::deserialize(d)?;
     parse_duration(&text).ok_or_else(|| {
@@ -390,9 +407,28 @@ mod tests {
         assert_eq!(c.segmentation.pause, Duration::from_millis(800));
         assert_eq!(c.segmentation.max_part, Duration::from_secs(60));
         let groq = &c.provider["groq"];
-        assert_eq!(groq.model.as_deref(), Some("whisper-large-v3"));
+        assert_eq!(groq.model, ["whisper-large-v3"]);
         assert!(matches!(groq.api_key, Some(Secret::Env { .. })));
         assert_eq!(c.history.max_size, 3 << 29);
+    }
+
+    #[test]
+    fn a_provider_can_list_fallback_models() {
+        let c: Config = toml::from_str(
+            r#"
+            [provider.groq]
+            model = ["whisper-large-v3-turbo", "whisper-large-v3"]
+            [provider.local]
+            base_url = "http://localhost:8080/v1"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            c.provider["groq"].model,
+            ["whisper-large-v3-turbo", "whisper-large-v3"]
+        );
+        assert!(c.provider["local"].model.is_empty());
+        assert!(toml::from_str::<Config>("[provider.groq]\nmodel = 3").is_err());
     }
 
     #[test]

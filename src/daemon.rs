@@ -26,15 +26,13 @@ use crate::recorder::Recorder;
 use crate::sound::{self, Cue};
 use crate::state::State;
 use crate::store::{Dictation, Done, Store};
-use crate::stt::{OpenAi, Retry, Transcript};
+use crate::stt::{Chain, Outcome, Transcript};
 use crate::tray::{TrayAction, TrayHandle};
 use crate::vad::{self, Part};
 use crate::{audio, paths};
 
 /// Parts transcribed at once.
 const IN_FLIGHT: usize = 3;
-/// Attempts per provider before falling back to the next one.
-const ATTEMPTS: u32 = 3;
 /// The clipboard is put back (or consolidated in live-paste mode) once pastes
 /// have paused this long.
 const RESTORE_AFTER: Duration = Duration::from_millis(600);
@@ -47,7 +45,7 @@ const PASTE_SETTLE: Duration = Duration::from_millis(120);
 /// What every dictation shares, fixed for the daemon's lifetime.
 struct Shared {
     store: Store,
-    providers: Vec<(String, OpenAi)>,
+    providers: Chain,
     /// Why no provider is usable, when none is.
     providers_error: Option<String>,
     vad_model: PathBuf,
@@ -92,13 +90,10 @@ pub async fn run() -> Result<()> {
     let listener = bind(&socket).await?;
     let data = paths::data_dir();
 
-    let mut providers = Vec::new();
-    let mut errors = Vec::new();
-    for name in &config.transcription.providers {
-        let settings = config.provider.get(name).cloned().unwrap_or_default();
-        match OpenAi::new(name, &settings) {
-            Ok(p) => providers.push((name.clone(), p)),
-            Err(e) => errors.push(format!("{e:#}")),
+    let (providers, errors) = Chain::from_config(&config);
+    if !providers.is_empty() {
+        for e in &errors {
+            tracing::warn!("skipping a provider: {e}");
         }
     }
     let providers_error = providers.is_empty().then(|| {
@@ -798,7 +793,11 @@ async fn transcribe_part(
     let _permit = shared.in_flight.acquire().await.ok()?;
     let began = Instant::now();
     let prompt = shared.language_config.prompt_for(language);
-    let outcome = match transcribe(&shared.providers, flac, language, prompt).await {
+    let outcome = match shared
+        .providers
+        .transcribe(flac, PART, language, prompt)
+        .await
+    {
         Ok(ok) => Ok(ok),
         Err((message, attempts)) => {
             if let Some(pcm) = samples
@@ -863,7 +862,8 @@ async fn transcribe_part(
     }
 }
 
-type TranscribeResult = Result<(String, String, Transcript, u32), (String, u32)>;
+/// What parts are sent as; the extension tells the provider the format.
+const PART: &str = "part.flac";
 
 /// Recursively bisects `samples` at its quietest middle energy valley (with
 /// 1.5 s overlap) and transcribes the pieces sequentially, deduplicating the
@@ -874,7 +874,7 @@ fn transcribe_split_fallback<'a>(
     language: Option<&'a str>,
     prompt: Option<&'a str>,
     depth: u8,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = TranscribeResult> + Send + 'a>> {
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Outcome> + Send + 'a>> {
     Box::pin(async move {
         let overlap = vad::frames(Duration::from_millis(1500)) * vad::FRAME;
         let Some((left, right)) = vad::Segmenter::split_samples_fallback(samples, overlap) else {
@@ -893,7 +893,11 @@ fn transcribe_split_fallback<'a>(
                 .map_err(|e| (format!("flac task failed: {e}"), total_attempts))?
                 .map_err(|e| (format!("flac encode failed: {e:#}"), total_attempts))?;
 
-            let res = match transcribe(&shared.providers, flac, language, prompt).await {
+            let res = match shared
+                .providers
+                .transcribe(flac, PART, language, prompt)
+                .await
+            {
                 Ok(ok) => ok,
                 Err((err, att)) => {
                     total_attempts += att;
@@ -939,42 +943,6 @@ fn transcribe_split_fallback<'a>(
             total_attempts,
         ))
     })
-}
-
-/// Tries each provider in order, retrying what can be retried.
-/// Returns (provider, model, transcript, attempts) or (last error, attempts).
-async fn transcribe(
-    providers: &[(String, OpenAi)],
-    flac: Vec<u8>,
-    language: Option<&str>,
-    prompt: Option<&str>,
-) -> Result<(String, String, Transcript, u32), (String, u32)> {
-    let mut attempts = 0;
-    let mut last = String::from("no provider");
-    for (name, provider) in providers {
-        for attempt in 0..ATTEMPTS {
-            attempts += 1;
-            match provider.transcribe(flac.clone(), language, prompt).await {
-                Ok(t) => return Ok((name.clone(), provider.model().to_owned(), t, attempts)),
-                Err(e) => {
-                    tracing::warn!("{name}: {e}");
-                    last = format!("{name}: {e}");
-                    match e.retry {
-                        Retry::Never => break,
-                        Retry::Later(after) if attempt + 1 < ATTEMPTS => {
-                            let backoff = Duration::from_secs(1 << attempt);
-                            tokio::time::sleep(
-                                after.unwrap_or(backoff).min(Duration::from_secs(10)),
-                            )
-                            .await;
-                        }
-                        Retry::Later(_) => {}
-                    }
-                }
-            }
-        }
-    }
-    Err((last, attempts))
 }
 
 /// Transcribes a dictation's unfinished parts again; returns its whole text,

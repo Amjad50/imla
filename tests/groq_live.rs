@@ -33,7 +33,7 @@ async fn the_fixture_transcribes_part_by_part() {
     std::fs::remove_dir_all(&dir).ok();
     assert_eq!(parts.len(), 2);
 
-    let groq = OpenAi::new(
+    let groq = OpenAi::per_model(
         "groq",
         &Provider {
             api_key: Some(Secret::Env {
@@ -42,7 +42,8 @@ async fn the_fixture_transcribes_part_by_part() {
             ..Default::default()
         },
     )
-    .unwrap();
+    .unwrap()
+    .remove(0);
     let mut texts = Vec::new();
     for part in &parts {
         let flac = imla::audio::flac(&part.samples).unwrap();

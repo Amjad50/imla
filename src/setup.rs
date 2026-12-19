@@ -151,8 +151,9 @@ pub async fn doctor() -> Result<()> {
         let mut usable = 0usize;
         for name in &c.transcription.providers {
             let settings = c.provider.get(name).cloned().unwrap_or_default();
-            match OpenAi::new(name, &settings) {
-                Ok(client) => {
+            match OpenAi::per_model(name, &settings) {
+                Ok(clients) => {
+                    let models: Vec<&str> = clients.iter().map(OpenAi::model).collect();
                     let key_hint = settings
                         .api_key
                         .as_ref()
@@ -162,7 +163,11 @@ pub async fn doctor() -> Result<()> {
                     p.report(
                         Level::Ok,
                         &format!("provider.{name}"),
-                        &format!("model {}, {key_hint}", client.model()),
+                        &format!(
+                            "model{} {}, {key_hint}",
+                            if models.len() > 1 { "s" } else { "" },
+                            models.join(" → ")
+                        ),
                     );
                     usable += 1;
                 }
@@ -450,7 +455,8 @@ fn render_config(
          providers = [\"groq\"]\n\
          \n\
          [provider.groq]\n\
-         model = \"whisper-large-v3-turbo\"\n\
+         # Tried in order; on Groq's free tier each model has its own daily quota.\n\
+         model = [\"whisper-large-v3-turbo\", \"whisper-large-v3\"]\n\
          api_key = {api_key_toml}\n\
          \n\
          [cleanup]\n\

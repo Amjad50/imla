@@ -2,13 +2,20 @@
 //! (Groq, OpenAI, a local whisper server, ...).
 
 use std::fmt;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use reqwest::{StatusCode, header};
 use serde::Deserialize;
 
-use crate::config::Provider;
+use crate::config::{Config, Provider};
+
+/// Attempts per model before falling back to the next one.
+const ATTEMPTS: u32 = 3;
+/// The longest a rate limit is waited out. A model told to wait longer (its
+/// daily or minute quota is used up) rests and the next model is used.
+const MAX_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Transcript {
@@ -52,16 +59,24 @@ pub struct OpenAi {
 }
 
 impl OpenAi {
+    /// One client for each of the provider's models, in the order to try them.
     /// `groq` and `openai` need only a key; other names need `base_url` and `model`.
-    pub fn new(name: &str, p: &Provider) -> Result<Self> {
-        let (base, model) = match name {
-            "groq" => ("https://api.groq.com/openai/v1", "whisper-large-v3-turbo"),
-            "openai" => ("https://api.openai.com/v1", "whisper-1"),
-            _ => ("", ""),
+    pub fn per_model(name: &str, p: &Provider) -> Result<Vec<Self>> {
+        let (base, models): (&str, &[&str]) = match name {
+            "groq" => (
+                "https://api.groq.com/openai/v1",
+                &["whisper-large-v3-turbo", "whisper-large-v3"],
+            ),
+            "openai" => ("https://api.openai.com/v1", &["whisper-1"]),
+            _ => ("", &[]),
         };
         let base = p.base_url.as_deref().unwrap_or(base).trim_end_matches('/');
-        let model = p.model.as_deref().unwrap_or(model);
-        if base.is_empty() || model.is_empty() {
+        let models: Vec<&str> = if p.model.is_empty() {
+            models.to_vec()
+        } else {
+            p.model.iter().map(|m| m.trim()).collect()
+        };
+        if base.is_empty() || models.is_empty() || models.contains(&"") {
             bail!("provider {name:?} needs base_url and model");
         }
         let key = p
@@ -76,12 +91,15 @@ impl OpenAi {
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(60))
             .build()?;
-        Ok(Self {
-            http,
-            url: format!("{base}/audio/transcriptions"),
-            model: model.to_owned(),
-            key,
-        })
+        Ok(models
+            .into_iter()
+            .map(|model| Self {
+                http: http.clone(),
+                url: format!("{base}/audio/transcriptions"),
+                model: model.to_owned(),
+                key: key.clone(),
+            })
+            .collect())
     }
 
     pub fn model(&self) -> &str {
@@ -160,6 +178,132 @@ impl OpenAi {
     }
 }
 
+/// What a transcription ended with: `(provider, model, transcript, attempts)`,
+/// or `(the last error, attempts)`.
+pub type Outcome = Result<(String, String, Transcript, u32), (String, u32)>;
+
+/// Every model of every provider in `transcription.providers`, tried in order.
+/// A model whose quota ran out rests until the provider says it is back.
+pub struct Chain {
+    links: Vec<Link>,
+}
+
+struct Link {
+    provider: String,
+    client: OpenAi,
+    /// Until when the provider said this model is rate limited.
+    resting_until: Mutex<Option<Instant>>,
+}
+
+impl Link {
+    fn resting(&self, now: Instant) -> bool {
+        self.resting_until
+            .lock()
+            .unwrap()
+            .is_some_and(|until| until > now)
+    }
+
+    fn rest(&self, until: Option<Instant>) {
+        *self.resting_until.lock().unwrap() = until;
+    }
+}
+
+impl Chain {
+    /// The chain of `transcription.providers`, and why any of them is left out.
+    pub fn from_config(config: &Config) -> (Self, Vec<String>) {
+        let providers: Vec<(&str, Provider)> = config
+            .transcription
+            .providers
+            .iter()
+            .map(|name| {
+                let settings = config.provider.get(name).cloned().unwrap_or_default();
+                (name.as_str(), settings)
+            })
+            .collect();
+        Self::new(providers.iter().map(|(name, p)| (*name, p)))
+    }
+
+    /// The chain of `providers` in order, and why any of them is left out.
+    pub fn new<'a>(
+        providers: impl IntoIterator<Item = (&'a str, &'a Provider)>,
+    ) -> (Self, Vec<String>) {
+        let mut links = Vec::new();
+        let mut errors = Vec::new();
+        for (name, settings) in providers {
+            match OpenAi::per_model(name, settings) {
+                Ok(clients) => links.extend(clients.into_iter().map(|client| Link {
+                    provider: name.to_owned(),
+                    client,
+                    resting_until: Mutex::new(None),
+                })),
+                Err(e) => errors.push(format!("{e:#}")),
+            }
+        }
+        (Self { links }, errors)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.links.is_empty()
+    }
+
+    /// Transcribes `bytes` (named `file_name`, whose extension gives the
+    /// format) with the first model that can, retrying what can be retried.
+    /// Resting models go last and get a single try, in case their quota is
+    /// back sooner than the provider said.
+    pub async fn transcribe(
+        &self,
+        bytes: Vec<u8>,
+        file_name: &str,
+        language: Option<&str>,
+        prompt: Option<&str>,
+    ) -> Outcome {
+        let now = Instant::now();
+        let (ready, resting): (Vec<&Link>, Vec<&Link>) =
+            self.links.iter().partition(|l| !l.resting(now));
+        let order = ready
+            .into_iter()
+            .map(|l| (l, ATTEMPTS))
+            .chain(resting.into_iter().map(|l| (l, 1)));
+
+        let mut attempts = 0;
+        let mut last = String::from("no provider");
+        for (link, tries) in order {
+            let name = format!("{}/{}", link.provider, link.client.model());
+            for attempt in 0..tries {
+                attempts += 1;
+                let result = link
+                    .client
+                    .transcribe_file(bytes.clone(), file_name, language, prompt)
+                    .await;
+                let e = match result {
+                    Ok(t) => {
+                        link.rest(None);
+                        let model = link.client.model().to_owned();
+                        return Ok((link.provider.clone(), model, t, attempts));
+                    }
+                    Err(e) => e,
+                };
+                tracing::warn!("{name}: {e}");
+                last = format!("{name}: {e}");
+                match e.retry {
+                    Retry::Never => break,
+                    Retry::Later(Some(after)) if after > MAX_WAIT => {
+                        tracing::warn!("{name} is rate limited for {after:?}, resting it");
+                        link.rest(Some(Instant::now() + after));
+                        break;
+                    }
+                    Retry::Later(after) if attempt + 1 < tries => {
+                        let backoff = Duration::from_secs(1 << attempt);
+                        tokio::time::sleep(after.unwrap_or(backoff).min(MAX_WAIT)).await;
+                    }
+                    Retry::Later(_) => {}
+                }
+            }
+        }
+        Err((last, attempts))
+    }
+}
+
 #[derive(Deserialize)]
 struct Verbose {
     text: String,
@@ -193,6 +337,39 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    const PART: &str = "part.flac";
+
+    fn response(status: &str, headers: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\n{headers}content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// Reads one whole HTTP request off `socket`.
+    async fn read_request(socket: &mut tokio::net::TcpStream) -> String {
+        let mut request = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = socket.read(&mut buf).await.unwrap();
+            request.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&request);
+            if let Some(end) = text.find("\r\n\r\n") {
+                let length = text[..end]
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                if request.len() >= end + 4 + length {
+                    return text.into_owned();
+                }
+            }
+        }
+    }
+
     /// Serves one canned HTTP response and hands back the request it got.
     async fn serve_once(
         status: &str,
@@ -201,45 +378,69 @@ mod tests {
     ) -> (String, tokio::task::JoinHandle<String>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let response = format!(
-            "HTTP/1.1 {status}\r\n{headers}content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-            body.len()
-        );
+        let response = response(status, headers, body);
         let task = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            let mut buf = [0u8; 8192];
-            loop {
-                let n = socket.read(&mut buf).await.unwrap();
-                request.extend_from_slice(&buf[..n]);
-                let text = String::from_utf8_lossy(&request);
-                if let Some(end) = text.find("\r\n\r\n") {
-                    let length = text[..end]
-                        .lines()
-                        .find_map(|l| {
-                            l.to_ascii_lowercase()
-                                .strip_prefix("content-length:")
-                                .map(|v| v.trim().parse::<usize>().unwrap())
-                        })
-                        .unwrap_or(0);
-                    if request.len() >= end + 4 + length {
-                        break;
-                    }
-                }
-            }
+            let request = read_request(&mut socket).await;
             socket.write_all(response.as_bytes()).await.unwrap();
-            String::from_utf8_lossy(&request).into_owned()
+            request
         });
         (url, task)
+    }
+
+    /// Answers each request by the model it names: `limited` models get a 429
+    /// with `retry-after`, the others a transcript naming them. Hands back the
+    /// models asked for, in order.
+    async fn serve_models(
+        limited: &'static [(&'static str, &'static str)],
+    ) -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let asked = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let request = read_request(&mut socket).await;
+                let model = request
+                    .split("name=\"model\"\r\n\r\n")
+                    .nth(1)
+                    .and_then(|rest| rest.lines().next())
+                    .unwrap_or_default()
+                    .to_owned();
+                log.lock().unwrap().push(model.clone());
+                let answer = match limited.iter().find(|(m, _)| *m == model) {
+                    Some((_, after)) => response(
+                        "429 Too Many Requests",
+                        &format!("retry-after: {after}\r\n"),
+                        r#"{"error":{"message":"Rate limit reached"}}"#,
+                    ),
+                    None => response("200 OK", "", &format!(r#"{{"text":"by {model}"}}"#)),
+                };
+                socket.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        (url, asked)
+    }
+
+    fn chain(url: &str, models: &[&str]) -> Chain {
+        let p = Provider {
+            base_url: Some(url.into()),
+            model: models.iter().map(|&m| m.to_owned()).collect(),
+            ..Default::default()
+        };
+        let (chain, errors) = Chain::new([("local-test", &p)]);
+        assert!(errors.is_empty(), "{errors:?}");
+        chain
     }
 
     fn provider(url: &str) -> OpenAi {
         let p = Provider {
             base_url: Some(url.into()),
-            model: Some("whisper-test".into()),
+            model: vec!["whisper-test".into()],
             ..Default::default()
         };
-        OpenAi::new("local-test", &p).unwrap()
+        OpenAi::per_model("local-test", &p).unwrap().remove(0)
     }
 
     #[tokio::test]
@@ -297,6 +498,66 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.retry, Retry::Never);
         assert!(e.message.contains("invalid key"));
+    }
+
+    #[test]
+    fn groq_falls_back_to_v3_by_default() {
+        let models: Vec<String> = OpenAi::per_model("groq", &Provider::default())
+            .unwrap()
+            .iter()
+            .map(|c| c.model().to_owned())
+            .collect();
+        assert_eq!(models, ["whisper-large-v3-turbo", "whisper-large-v3"]);
+        let local = Provider {
+            base_url: Some("http://localhost".into()),
+            ..Default::default()
+        };
+        assert!(OpenAi::per_model("local", &local).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_used_up_model_rests_while_the_next_one_works() {
+        let (url, asked) = serve_models(&[("turbo", "3600")]).await;
+        let chain = chain(&url, &["turbo", "v3"]);
+
+        let (provider, model, t, attempts) =
+            chain.transcribe(vec![], PART, None, None).await.unwrap();
+        assert_eq!((provider.as_str(), model.as_str()), ("local-test", "v3"));
+        assert_eq!(t.text, "by v3");
+        assert_eq!(attempts, 2, "no waiting out an hour-long limit");
+
+        // The next part goes straight to v3.
+        let (_, model, _, attempts) = chain.transcribe(vec![], PART, None, None).await.unwrap();
+        assert_eq!((model.as_str(), attempts), ("v3", 1));
+        assert_eq!(*asked.lock().unwrap(), ["turbo", "v3", "v3"]);
+    }
+
+    #[tokio::test]
+    async fn resting_models_still_get_one_try_when_nothing_else_works() {
+        let (url, asked) = serve_models(&[("turbo", "3600"), ("v3", "60")]).await;
+        let chain = chain(&url, &["turbo", "v3"]);
+        let (message, attempts) = chain
+            .transcribe(vec![], PART, None, None)
+            .await
+            .unwrap_err();
+        assert!(message.starts_with("local-test/v3: 429"), "{message}");
+        assert_eq!(attempts, 2);
+
+        let (_, attempts) = chain
+            .transcribe(vec![], PART, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(attempts, 2, "one try each, no retries");
+        assert_eq!(*asked.lock().unwrap(), ["turbo", "v3", "turbo", "v3"]);
+    }
+
+    #[tokio::test]
+    async fn short_rate_limits_are_waited_out_on_the_same_model() {
+        let (url, asked) = serve_models(&[("turbo", "0.01")]).await;
+        let chain = chain(&url, &["turbo", "v3"]);
+        let (_, model, _, attempts) = chain.transcribe(vec![], PART, None, None).await.unwrap();
+        assert_eq!((model.as_str(), attempts), ("v3", ATTEMPTS + 1));
+        assert_eq!(*asked.lock().unwrap(), ["turbo", "turbo", "turbo", "v3"]);
     }
 
     #[tokio::test]

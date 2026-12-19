@@ -71,7 +71,9 @@ next_language = "F8"
 list = ["auto", "en", "ar"]
 
 [provider.groq]
-model = "whisper-large-v3-turbo"
+# Tried in order. Groq's free tier limits each model separately (100 requests a day),
+# so a model that runs out rests until its quota is back and the next one takes over.
+model = ["whisper-large-v3-turbo", "whisper-large-v3"]
 api_key = { file = "~/.config/imla/groq.key" } # or { env = "GROQ_API_KEY" } / { cmd = "..." }
 ```
 
