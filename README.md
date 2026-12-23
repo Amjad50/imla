@@ -8,7 +8,7 @@
 
 **imla** is a lightweight voice dictation tool for Linux (Wayland) written in Rust.
 
-Press a shortcut, speak, and the transcribed text is pasted where your cursor is using Groq (or any OpenAI-compatible Whisper API). It splits and transcribes speech in the background at pauses so pasting on stop is nearly instant (with an optional live-paste toggle in the tray or CLI), lets you switch dictation languages mid-sentence, and keeps local recordings in history so failed requests can be retried.
+Press a shortcut, speak, and the transcribed text is pasted where your cursor is using Groq, Azure Speech, or any OpenAI-compatible Whisper API. It splits and transcribes speech in the background at pauses so pasting on stop is nearly instant (with an optional live-paste toggle in the tray or CLI), lets you switch dictation languages mid-sentence, and keeps local recordings in history so failed requests can be retried.
 
 ## Installation
 
@@ -76,6 +76,20 @@ list = ["auto", "en", "ar"]
 model = ["whisper-large-v3-turbo", "whisper-large-v3"]
 api_key = { file = "~/.config/imla/groq.key" } # or { env = "GROQ_API_KEY" } / { cmd = "..." }
 ```
+
+To use Azure Speech (MAI-Transcribe), name the provider `azure`:
+
+```toml
+[transcription]
+providers = ["azure", "groq"] # tried in order
+
+[provider.azure]
+base_url = "https://<region>.api.cognitive.microsoft.com" # the resource's endpoint
+model = "MAI-Transcribe-2.5" # the default
+api_key = { file = "~/.config/imla/azure.key" }
+```
+
+`languages.prompts` are not sent to Azure, which has no equivalent.
 
 ## CLI
 

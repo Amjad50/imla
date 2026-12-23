@@ -29,8 +29,8 @@ pub struct Polisher {
 impl Polisher {
     /// Builds a polisher if `polish.enabled` is true; returns `Ok(None)` when
     /// disabled. When `base_url` or `api_key` are omitted, they are inherited
-    /// from `[provider.<polish.provider>]` (defaulting to the first provider or
-    /// `"groq"`).
+    /// from `[provider.<polish.provider>]` (defaulting to the first provider, or
+    /// `"groq"` when that is `azure`, whose endpoint has no chat API).
     pub fn from_config(
         polish: &Polish,
         providers: &BTreeMap<String, Provider>,
@@ -42,7 +42,7 @@ impl Polisher {
         let source_name = polish
             .provider
             .as_deref()
-            .or(default_provider)
+            .or(default_provider.filter(|p| *p != "azure"))
             .unwrap_or("groq");
         let inherited = providers.get(source_name);
 

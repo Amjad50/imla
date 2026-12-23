@@ -1,5 +1,5 @@
 //! Speech to text over an OpenAI-compatible `/audio/transcriptions` endpoint
-//! (Groq, OpenAI, a local whisper server, ...).
+//! (Groq, OpenAI, a local whisper server, ...) or Azure Speech.
 
 use std::fmt;
 use std::sync::Mutex;
@@ -56,11 +56,14 @@ pub struct OpenAi {
     url: String,
     model: String,
     key: Option<String>,
+    /// Speaks the Azure Speech API instead.
+    azure: bool,
 }
 
 impl OpenAi {
     /// One client for each of the provider's models, in the order to try them.
-    /// `groq` and `openai` need only a key; other names need `base_url` and `model`.
+    /// `groq` and `openai` need only a key, `azure` a key and `base_url` (the
+    /// resource's endpoint); other names need `base_url` and `model`.
     pub fn per_model(name: &str, p: &Provider) -> Result<Vec<Self>> {
         let (base, models): (&str, &[&str]) = match name {
             "groq" => (
@@ -68,6 +71,7 @@ impl OpenAi {
                 &["whisper-large-v3-turbo", "whisper-large-v3"],
             ),
             "openai" => ("https://api.openai.com/v1", &["whisper-1"]),
+            "azure" => ("", &["MAI-Transcribe-2.5"]),
             _ => ("", &[]),
         };
         let base = p.base_url.as_deref().unwrap_or(base).trim_end_matches('/');
@@ -79,6 +83,12 @@ impl OpenAi {
         if base.is_empty() || models.is_empty() || models.contains(&"") {
             bail!("provider {name:?} needs base_url and model");
         }
+        let azure = name == "azure";
+        let path = if azure {
+            "speechtotext/transcriptions:transcribe?api-version=2025-10-15"
+        } else {
+            "audio/transcriptions"
+        };
         let key = p
             .api_key
             .as_ref()
@@ -95,9 +105,10 @@ impl OpenAi {
             .into_iter()
             .map(|model| Self {
                 http: http.clone(),
-                url: format!("{base}/audio/transcriptions"),
+                url: format!("{base}/{path}"),
                 model: model.to_owned(),
                 key: key.clone(),
+                azure,
             })
             .collect())
     }
@@ -107,7 +118,8 @@ impl OpenAi {
     }
 
     /// Transcribes one FLAC part. `language` is an ISO-639-1 code; `None` lets
-    /// the provider detect it. `prompt` is an optional Whisper steering prompt.
+    /// the provider detect it. `prompt` is an optional Whisper steering prompt,
+    /// which Azure has no equivalent for and never gets.
     pub async fn transcribe(
         &self,
         flac: Vec<u8>,
@@ -128,20 +140,37 @@ impl OpenAi {
         prompt: Option<&str>,
     ) -> Result<Transcript, Error> {
         let file = reqwest::multipart::Part::bytes(bytes).file_name(file_name.to_owned());
-        let mut form = reqwest::multipart::Form::new()
-            .part("file", file)
-            .text("model", self.model.clone())
-            .text("response_format", "verbose_json")
-            .text("temperature", "0");
-        if let Some(language) = language {
-            form = form.text("language", language.to_owned());
-        }
-        if let Some(prompt) = prompt.map(str::trim).filter(|p| !p.is_empty()) {
-            form = form.text("prompt", prompt.to_owned());
+        let mut form = reqwest::multipart::Form::new();
+        if self.azure {
+            let mut definition = serde_json::json!({
+                "enhancedMode": { "enabled": true, "model": self.model }
+            });
+            if let Some(language) = language {
+                definition["locales"] = serde_json::json!([language]);
+            }
+            form = form
+                .part("audio", file)
+                .text("definition", definition.to_string());
+        } else {
+            form = form
+                .part("file", file)
+                .text("model", self.model.clone())
+                .text("response_format", "verbose_json")
+                .text("temperature", "0");
+            if let Some(language) = language {
+                form = form.text("language", language.to_owned());
+            }
+            if let Some(prompt) = prompt.map(str::trim).filter(|p| !p.is_empty()) {
+                form = form.text("prompt", prompt.to_owned());
+            }
         }
         let mut request = self.http.post(&self.url).multipart(form);
         if let Some(key) = &self.key {
-            request = request.bearer_auth(key);
+            request = if self.azure {
+                request.header("Ocp-Apim-Subscription-Key", key)
+            } else {
+                request.bearer_auth(key)
+            };
         }
 
         let response = request.send().await.map_err(|e| Error {
@@ -170,11 +199,15 @@ impl OpenAi {
                 retry,
             });
         }
-        let body: Verbose = response.json().await.map_err(|e| Error {
+        let body = if self.azure {
+            response.json::<Azure>().await.map(Transcript::from)
+        } else {
+            response.json::<Verbose>().await.map(Transcript::from)
+        };
+        body.map_err(|e| Error {
             message: format!("unreadable response: {e}"),
             retry: Retry::Later(None),
-        })?;
-        Ok(body.into())
+        })
     }
 }
 
@@ -332,6 +365,36 @@ impl From<Verbose> for Transcript {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Azure {
+    combined_phrases: Vec<AzureText>,
+    #[serde(default)]
+    phrases: Vec<AzurePhrase>,
+}
+
+#[derive(Deserialize)]
+struct AzureText {
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct AzurePhrase {
+    locale: Option<String>,
+}
+
+impl From<Azure> for Transcript {
+    fn from(a: Azure) -> Self {
+        let texts: Vec<&str> = a.combined_phrases.iter().map(|c| c.text.trim()).collect();
+        Self {
+            text: texts.join(" ").trim().to_owned(),
+            language: a.phrases.into_iter().find_map(|p| p.locale),
+            avg_logprob: None,
+            no_speech_prob: None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,6 +531,53 @@ mod tests {
         ] {
             assert!(request.contains(field), "missing {field:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn azure_gets_its_own_request_and_response_shape() {
+        let body = r#"{"durationMilliseconds":1200,"combinedPhrases":[{"text":" مرحبا "}],
+            "phrases":[{"offsetMilliseconds":40,"text":"مرحبا","locale":"ar","confidence":0}]}"#;
+        let (url, server) = serve_once("200 OK", "", body).await;
+        let mut azure = OpenAi::per_model(
+            "azure",
+            &Provider {
+                base_url: Some(format!("{url}/")),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .remove(0);
+        azure.key = Some("secret".into());
+        let t = azure
+            .transcribe(b"fLaCdata".to_vec(), Some("ar"), Some("steer"))
+            .await
+            .unwrap();
+        assert_eq!(t.text, "مرحبا");
+        assert_eq!(t.language.as_deref(), Some("ar"));
+
+        let request = server.await.unwrap();
+        assert!(request.starts_with(
+            "POST /speechtotext/transcriptions:transcribe?api-version=2025-10-15 HTTP"
+        ));
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("ocp-apim-subscription-key: secret")
+        );
+        assert!(!request.to_ascii_lowercase().contains("authorization:"));
+        assert!(!request.contains("steer"));
+        assert!(request.contains("name=\"audio\""));
+        let definition = request
+            .lines()
+            .find(|l| l.starts_with('{'))
+            .expect("a definition");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(definition).unwrap(),
+            serde_json::json!({
+                "enhancedMode": { "enabled": true, "model": "MAI-Transcribe-2.5" },
+                "locales": ["ar"]
+            })
+        );
     }
 
     #[tokio::test]

@@ -109,7 +109,7 @@ impl Default for Transcription {
     }
 }
 
-/// An OpenAI-compatible `/audio/transcriptions` endpoint.
+/// An OpenAI-compatible `/audio/transcriptions` endpoint, or Azure Speech when named `azure`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Provider {
@@ -191,7 +191,7 @@ impl Default for Cleanup {
 pub struct Polish {
     /// Run an optional fast LLM cleanup pass after transcription.
     pub enabled: bool,
-    /// Provider section to inherit `base_url` and `api_key` from (default: first provider / `"groq"`).
+    /// Provider section to inherit `base_url` and `api_key` from (default: first provider, or `"groq"` if that is `"azure"`).
     pub provider: Option<String>,
     pub base_url: Option<String>,
     pub model: Option<String>,
